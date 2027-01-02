@@ -23,6 +23,7 @@ const KINDS = [
   "generated_image",
   "artifact_published",
   "shared_file",
+  "media_cheered",
   "preview_published",
   "gateway_artifact",
   "skill_loaded",

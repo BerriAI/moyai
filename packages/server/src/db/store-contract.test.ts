@@ -702,6 +702,26 @@ for (const backend of backends) {
         assert.equal(Date.parse(after!.updatedAt), Date.parse(event.createdAt))
       })
 
+      it("a cheer reaches the session's events and leaves its activity, its place in a list and its row as they were", async () => {
+        const session = await newSession({ updatedAt: at(0), lastActiveAt: at(0) })
+        await append(session.id, null, "shared_file", { name: `${randomUUID()}.png` })
+        await store.updateSession(session.id, { lastActiveAt: at(5), needsYou: "Pick a branch", activity: "Running tests" })
+        const before = (await store.getSession(session.id))!
+        const lists = { count: 0 }
+        // Earlier changes have been told by now, so anything heard from here on is the cheer's doing.
+        await pause(100)
+        const unsubscribe = store.subscribeSessions?.(session.userId, () => { lists.count++ })
+        await pause(100)
+        lists.count = 0
+        const event = await append(session.id, null, "media_cheered", { name: "a.png", cheers: [{ userId: "tin", name: "Tin" }] })
+        assert.equal(event.seq, 2)
+        assert.deepEqual((await store.listEvents(session.id, 1)).map(instant), [instant(event)])
+        assert.deepEqual(await store.getSession(session.id), { ...before, latestEventSeq: 2 })
+        await pause(100)
+        unsubscribe?.()
+        assert.equal(lists.count, 0, "the owner's session list is not told")
+      })
+
       it("does not count a failed or abandoned checkpoint as activity", async () => {
         const session = await newSession({ updatedAt: at(0), lastActiveAt: at(0) })
         await append(session.id, null, "sandbox_checkpoint_failed", { reason: "too large" })

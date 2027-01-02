@@ -1781,7 +1781,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
     assert.equal(attempts, 1)
   })
 
-  it("does not abort a concurrent harness switch when sandbox_checkpoint_failed lands", async t => {
+  for (const kind of ["sandbox_checkpoint_failed", "media_cheered"] as const) it(`does not abort a concurrent harness switch when ${kind} lands`, async t => {
     const { server, createSource } = await harnessSwitchFixture(t)
     const sessionId = await createSource("Start work")
     const session = (await server.store.getSession(sessionId))!
@@ -1794,7 +1794,7 @@ describe("@moyai/server end-to-end lifecycle", () => {
       const activity = await checkActivity(endpoint, headers)
       if (!injected) {
         injected = true
-        await server.store.appendEvent(sessionId, null, "sandbox_checkpoint_failed", {
+        await server.store.appendEvent(sessionId, null, kind, kind === "media_cheered" ? { name: "a.png", cheers: [] } : {
           sandboxId: session.sandboxId, host: new URL(session.sandboxEndpoint!).host, errorClass: "Error",
         })
       }
@@ -2928,6 +2928,30 @@ describe("@moyai/server end-to-end lifecycle", () => {
     const handoff = await readFile(join(await workspaceFor(linkedId), ".moyai", "handoff-context.md"), "utf8")
     assert.match(handoff, /Decision made before the switch/)
     assert.doesNotMatch(handoff, /Unrelated decision after the switch/)
+  })
+
+  it("switches a bot chat's harness in place when a teammate's cheer lands first, and not when work does", async t => {
+    const { server, send } = await harnessSwitchFixture(t)
+    const post = (url: string, payload?: object) => server.app.inject({ method: "POST", url, payload })
+    const { bot } = (await post("/api/bots", { name: "Reviewer", harnessId: "claude-code" })).json()
+    const { session } = (await post(`/api/bots/${bot.id}/chat`)).json()
+    await send(session.id, "Start the conversation")
+    // The event lands after the switch read the session and before it takes the session's lock.
+    const withSession = server.store.withSession.bind(server.store)
+    const land = (kind: "media_cheered" | "task_result") => {
+      const restore = t.mock.method(server.store, "withSession", async (id: string, work: Parameters<typeof withSession>[1]) => {
+        if (id !== session.id) return withSession(id, work)
+        restore.mock.restore()
+        await server.store.appendEvent(session.id, null, kind, kind === "media_cheered" ? { name: "a.png", cheers: [] } : { taskId: "t", title: "T", text: "x" })
+        return withSession(id, work)
+      })
+    }
+    land("task_result")
+    assert.equal((await post(`/api/sessions/${session.id}/switch-harness`, { harnessId: "codex", inPlace: true })).statusCode, 409)
+    land("media_cheered")
+    const switched = await post(`/api/sessions/${session.id}/switch-harness`, { harnessId: "codex", inPlace: true })
+    assert.equal(switched.statusCode, 200, switched.body)
+    assert.equal((await server.store.getSession(session.id))?.harnessId, "codex")
   })
 
   it("hands off bot chat tool and task outcomes after an in-place harness switch", async t => {

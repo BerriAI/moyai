@@ -5977,6 +5977,75 @@ test("a channel member cannot open an incognito session", async t => {
   assert.equal((await open(secret.id)).statusCode, 404)
 })
 
+test("whoever can open a session cheers a picture it showed once, and only its open pages hear of it", async t => {
+  const { app, config, owner, guest, stranger, store, sessions, teammate, id } = await sharedWeb(t)
+  const image = `image-${randomUUID()}.png`
+  await store.saveImage(id, image, Buffer.from("png"))
+  await store.appendEvent(id, null, "generated_image", { name: image })
+  const cheer = (as: typeof owner, cheered: boolean, name = image) => as("PUT" as "POST", `/cheers/${name}`, { cheered })
+  const kinds = async () => (await store.listEvents(id)).filter(event => event.kind === "media_cheered")
+
+  // A session in a channel thread has cheering for both sides, and starts with none.
+  assert.deepEqual((await owner("GET")).json().session.cheers, {})
+  assert.deepEqual((await guest("GET")).json().session.cheers, {})
+  assert.equal((await stranger("PUT" as "POST", `/cheers/${image}`, { cheered: true })).statusCode, 404)
+  assert.equal((await cheer(guest, true, `image-${randomUUID()}.png`)).statusCode, 404, "a file the session never showed")
+  assert.equal((await cheer(guest, true, "..%2Fsecret.png")).statusCode, 404)
+  assert.equal((await guest("PUT" as "POST", `/cheers/${image}`, { cheered: "yes" })).statusCode, 400)
+  assert.deepEqual(await kinds(), [])
+
+  const before = (await store.getSession(id))!
+  const listed = { owner: 0 }
+  const unsubscribe = store.subscribeSessions(before.userId, () => { listed.owner++ })
+  t.after(unsubscribe)
+  const heard: unknown[] = []
+  const unwatch = sessions.watchEvents(id, before.latestEventSeq, event => { heard.push(event.payload) }, error => { throw error })
+  t.after(unwatch)
+  const joined = await store.participatedSessions(teammate.id, 50)
+
+  const first = await cheer(guest, true)
+  assert.equal(first.statusCode, 200, first.body)
+  const theirs = { userId: teammate.id, name: teammate.id }
+  assert.deepEqual(first.json(), { cheers: [theirs], seq: before.latestEventSeq + 1 })
+  // Asking again is the same answer and no second event.
+  assert.deepEqual((await cheer(guest, true)).json(), first.json())
+  assert.deepEqual((await kinds()).map(event => event.payload), [{ name: image, cheers: [theirs] }])
+  for (let i = 0; i < 100 && !heard.length; i++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(heard, [{ name: image, cheers: [theirs] }], "a page with the session open hears it live")
+
+  // Nothing about the session's place in anyone's list moved, and nobody's list was told.
+  assert.deepEqual(await store.getSession(id), { ...before, latestEventSeq: before.latestEventSeq + 1 })
+  assert.deepEqual(await store.participatedSessions(teammate.id, 50), joined)
+  assert.deepEqual(await store.listRuns(id), await store.listRuns(id, { authored: true }))
+  assert.equal(listed.owner, 0)
+
+  const mine = { userId: user.id, name: user.id }
+  assert.deepEqual((await cheer(owner, true)).json().cheers, [theirs, mine])
+  for (const view of [await owner("GET"), await guest("GET"), await guest("GET", "?metadataOnly=true")]) {
+    assert.deepEqual(view.json().session.cheers, { [image]: [theirs, mine] })
+  }
+  assert.deepEqual((await cheer(guest, false)).json().cheers, [mine])
+  assert.deepEqual((await cheer(guest, false)).json().cheers, [mine])
+  assert.equal((await kinds()).length, 3)
+  assert.equal(listed.owner, 0)
+
+  // A session only its owner can open has no cheering: nothing is said about it, and a cheer is refused.
+  const authorization = `Bearer ${signSessionToken({ ...user, name: "", email: "owner@example.test", role: "member" }, config.sessionSecret)}`
+  const alone = await store.createSession({ ...before, id: "sess-alone", latestEventSeq: 0 })
+  await store.saveImage(alone.id, image, Buffer.from("png"))
+  const put = (session: string, cheered: boolean) => app.inject({ method: "PUT", url: `/api/sessions/${session}/cheers/${image}`, payload: { cheered }, headers: { authorization } })
+  assert.equal(Object.hasOwn((await app.inject({ url: `/api/sessions/${alone.id}`, headers: { authorization } })).json().session, "cheers"), false)
+  assert.equal((await put(alone.id, true)).statusCode, 409)
+  assert.deepEqual(await store.listEvents(alone.id), [])
+  // An incognito session keeps none, even for its owner.
+  const secret = await store.createSession({ ...before, id: "sess-hidden", latestEventSeq: 0, incognito: true })
+  await store.saveImage(secret.id, image, Buffer.from("png"))
+  assert.equal((await put(secret.id, true)).statusCode, 404)
+  // Without a name the person is known by their email.
+  assert.deepEqual((await put(id, false)).json().cheers, [])
+  assert.deepEqual((await put(id, true)).json().cheers, [{ userId: user.id, name: "owner@example.test" }])
+})
+
 test("a channel participant can read the transcript but not the owner's local handoff", async t => {
   const { owner, guest, store, sessions, id } = await sharedWeb(t)
   const [run] = await store.listRuns(id)

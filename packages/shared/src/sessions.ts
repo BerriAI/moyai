@@ -64,6 +64,16 @@ export const SessionGoalSchema = z.object({
 })
 export type SessionGoal = z.infer<typeof SessionGoalSchema>
 
+// One person's cheer on a picture or video a session showed. `name` is theirs as it was when they cheered.
+export const MediaCheerSchema = z.object({ userId: z.string(), name: z.string() })
+export type MediaCheer = z.infer<typeof MediaCheerSchema>
+/** Who cheered each file, by file name, in the order they cheered. */
+export const MediaCheersSchema = z.record(z.string(), z.array(MediaCheerSchema))
+export type MediaCheers = z.infer<typeof MediaCheersSchema>
+export const MediaCheerInputSchema = z.object({ cheered: z.boolean() }).strict()
+/** What a `media_cheered` event carries: everyone who cheers the file now. */
+export const MediaCheeredSchema = z.object({ name: z.string(), cheers: z.array(MediaCheerSchema) })
+
 export const SessionSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -94,6 +104,9 @@ export const SessionSchema = z.object({
   // The owner's name, for a viewer who reached this session through its Slack channel.
   // Computed on authenticated responses. Never accepted as input.
   sharedBy: z.string().optional(),
+  // Who cheered each picture or video this session showed, by file name, in the order they cheered.
+  // Computed on authenticated session detail responses. Never accepted as input.
+  cheers: MediaCheersSchema.optional(),
   automationId: z.string().nullable().optional(),
   taskKey: z.string().nullable().optional(),
   harnessId: z.string(),
@@ -192,6 +205,7 @@ export const SessionEventKindSchema = z.enum([
   "generated_image",
   "artifact_published",
   "shared_file",
+  "media_cheered",
   "preview_published",
   "gateway_artifact",
   "skill_loaded",

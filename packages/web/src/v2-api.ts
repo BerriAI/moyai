@@ -93,6 +93,7 @@ import type {
   SkillPage,
   SkillPublication,
   TalkTurn,
+  MediaCheer,
 } from "@moyai/shared"
 import { takeBootRequest } from "./bootRequests"
 
@@ -545,6 +546,12 @@ export const api = {
     if (outcome === "failed") throw new Error("Couldn’t send feedback to PostHog. Try again.")
     return { outcome }
   },
+  /** Gives or takes back the reader's own cheer on a picture or video the session showed. */
+  cheerMedia: (sessionId: string, name: string, cheered: boolean) =>
+    req<{ cheers: MediaCheer[]; seq: number }>(`/api/sessions/${encodeURIComponent(sessionId)}/cheers/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      body: JSON.stringify({ cheered }),
+    }),
   interruptSession: (sessionId: string) =>
     req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}/interrupt`, { method: "POST" }),
   /** Trades a WebRTC offer for the voice model's answer. Without a session the call starts one. */

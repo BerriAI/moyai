@@ -3,7 +3,7 @@ import { useLocation } from "react-router"
 import { ArrowUp, AtSign, BookOpen, ChevronRight, FileText, GitPullRequest, Images, LoaderCircle, Mic, Slack, Square, SquarePen, WifiOff } from "lucide-react"
 import { ATTACHMENT_PROMPT, feedbackCommand } from "@moyai/shared"
 import { composerCommand, findHarness } from "../composerCommands"
-import type { Approval, HarnessEntry, Mention, PullRequestRef, ReasoningEffort, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
+import type { Approval, HarnessEntry, MediaCheers, Mention, PullRequestRef, ReasoningEffort, Session, SessionFolder, SessionProfile, SessionProfiles, SkillRef } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
 import { ArtifactViewer } from "./Artifacts"
 import { ComputerPanel } from "./ComputerPanel"
@@ -196,6 +196,8 @@ interface SessionViewProps {
   onDecideApproval: (approvalId: string, approved: boolean, always?: boolean) => Promise<void>
   onGoalChange?: (goal: Session["goal"]) => void
   onSendNow?: (activeRunId: string, queuedRunId: string) => void
+  cheers?: MediaCheers
+  onCheer?: (name: string, cheered: boolean) => Promise<void>
   /** Everything loaded of this session's conversation is on screen. */
   onTranscriptDrawn?: (sessionId: string) => void
 }
@@ -291,6 +293,8 @@ export function SessionView({
   onDecideApproval,
   onGoalChange,
   onSendNow,
+  cheers,
+  onCheer,
   onTranscriptDrawn,
   composerDraft,
 }: SessionViewProps) {
@@ -861,6 +865,7 @@ export function SessionView({
                 followUpRuns={followUpRuns} activeRunId={runningRunId}
                 compactionStartedAt={compactionStartedAt}
                 onSelectSession={onSelectSession} onDecideApproval={onDecideApproval} onSendNow={onSendNow}
+                cheers={cheers} reader={accountId} onCheer={onCheer}
                 onOpenTab={selectTab} openArtifact={artifact}
                 onOpenArtifact={id => { selectPanel(null); setArtifact(id) }} bot={botChat.bot} yoloAllowed={yoloAllowed}
                 onDrawn={onTranscriptDrawn && (() => onTranscriptDrawn(session.id))} />}

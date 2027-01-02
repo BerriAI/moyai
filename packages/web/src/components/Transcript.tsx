@@ -1,6 +1,6 @@
 import React from "react"
-import { ArrowDown, Check, ChevronRight, Copy, Download, FileText, Globe, LoaderCircle } from "lucide-react"
-import type { Approval, Bot, ComputerMedia, HarnessEntry, Session, SessionEventKind } from "@moyai/shared"
+import { ArrowDown, Check, ChevronRight, Copy, Download, FileText, Globe, LoaderCircle, PartyPopper } from "lucide-react"
+import type { Approval, Bot, ComputerMedia, HarnessEntry, MediaCheer, MediaCheers, Session, SessionEventKind } from "@moyai/shared"
 import { captureLinks } from "./computerMedia"
 import { UploadedFiles } from "./Attachment"
 import { ImagePreview } from "./ImagePreview"
@@ -23,6 +23,8 @@ import { InlineArtifact, type ArtifactCache } from "./Artifacts"
 import { eventSlot, registerEvent, type EventSlot, type TranscriptView } from "./transcriptEvent"
 import { EARLIER_ROWS, LATEST_ROWS, nextStep } from "./historySteps"
 import { useTranscriptTiming } from "../timing"
+import { Initials } from "../brand"
+import { cheerLine } from "./mediaCheers"
 
 function CopyResponse({ text }: { text: string }) {
   const [result, setResult] = React.useState<"copied" | "error">()
@@ -184,9 +186,57 @@ function SharedVideo({ url, label, onError }: { url: string; label: string; onEr
   return <video ref={video} src={url} controls preload={near ? "metadata" : "none"} playsInline aria-label={label} onError={onError} />
 }
 
+/** What a picture or video needs to be cheered: who cheers it now, who is reading, and how to change the reader's own cheer. */
+type Cheering = { cheers: MediaCheer[]; reader?: string; change: (cheered: boolean) => Promise<void> }
+
+// One quiet control beside Download. A person cheers once, and the same control takes the cheer back.
+function CheerButton({ cheers, reader, change }: Cheering) {
+  const mine = cheers.some(cheer => cheer.userId === reader)
+  const [saving, setSaving] = React.useState(false)
+  const [failed, setFailed] = React.useState<string>()
+  const toggle = async () => {
+    if (saving) return
+    setSaving(true)
+    setFailed(undefined)
+    try { await change(!mine) }
+    catch { setFailed(mine ? "Couldn’t take back your cheer. Try again." : "Couldn’t cheer. Try again.") }
+    finally { setSaving(false) }
+  }
+  // Kept focusable while it saves, so a keyboard user is still on it when the answer lands.
+  return <>
+    <button type="button" className="copy-response media-cheer" aria-pressed={mine} aria-disabled={saving || undefined}
+      title={mine ? "Take back your cheer" : "Cheer this"} onClick={toggle}>
+      <PartyPopper size={15} aria-hidden />{mine ? "Cheered" : "Cheer"}
+    </button>
+    <span role="status" className="media-cheer-failed">{failed}</span>
+  </>
+}
+
+// Who cheered, under the figure's actions. Nothing is drawn until someone has.
+function CheerLine({ cheers, reader }: Pick<Cheering, "cheers" | "reader">) {
+  const place = React.useContext(Place)
+  const line = React.useRef<HTMLParagraphElement>(null)
+  const was = React.useRef<number>(undefined)
+  const shown = cheers.length > 0
+  // The line arrives while the page is open, and the conversation has to hear that the row grew. A line that was
+  // there when the row was first drawn is part of the row's own height.
+  React.useLayoutEffect(() => {
+    const height = line.current?.getBoundingClientRect().height ?? 0
+    const before = was.current
+    was.current = height
+    if (before !== undefined && line.current && height !== before) place?.current(line.current, height - before)
+  }, [shown, place])
+  if (!shown) return null
+  const { named, names, everyone } = cheerLine(cheers, reader)
+  return <p ref={line} className="media-cheers" title={everyone}>
+    <span className="media-cheer-faces">{named.map(cheer => <Initials key={cheer.userId} name={cheer.name} />)}</span>
+    <span className="media-cheer-names">{names}</span><span>{" cheered"}</span>
+  </p>
+}
+
 // An image or video the agent showed in chat: a relay-generated image, or a file shared with send_file.
-function SharedMedia({ url, kind, filename, text, label = filename }: {
-  url: string; kind: "image" | "video"; filename: string; text?: string; label?: string
+function SharedMedia({ url, kind, filename, text, label = filename, cheering }: {
+  url: string; kind: "image" | "video"; filename: string; text?: string; label?: string; cheering?: Cheering
 }) {
   const place = React.useContext(Place)
   const [failed, setFailed] = React.useState(false)
@@ -215,7 +265,11 @@ function SharedMedia({ url, kind, filename, text, label = filename }: {
         <img src={url} alt={label} loading="lazy" onError={fail} />
       </ImagePreview>}
     {text && <figcaption>{text}</figcaption>}
-    <a href={url} download={filename} className="copy-response"><Download size={15} />Download</a>
+    <div className="media-actions">
+      <a href={url} download={filename} className="copy-response"><Download size={15} />Download</a>
+      {cheering && <CheerButton {...cheering} />}
+    </div>
+    {cheering && <CheerLine cheers={cheering.cheers} reader={cheering.reader} />}
   </figure>
 }
 
@@ -243,10 +297,17 @@ event("work", row("work"), ({ row, view }) => <TurnWork row={row} draw={view.ren
 event("activity", row("activity"), ({ row: item, view: { active, running, onOpenFile } }) => <SessionActivity
   active={item === active} thinking={item.thinking} tools={item.tools} omitted={item.omitted} thought={item.thought} plan={item.plan}
   reasoningTokens={item.reasoningTokens} running={running && !item.finished} onOpenFile={onOpenFile} />)
-event("image", row("image"), ({ row: item }) => <SharedMedia kind="image" filename={item.name} label="Generated image"
-  url={`/api/sessions/${encodeURIComponent(item.sessionId)}/images/${item.name}`} />)
-event("media", row("media"), ({ row: item }) => <SharedMedia kind={item.file.kind} filename={item.file.filename}
-  text={item.file.text} url={`/api/sessions/${encodeURIComponent(item.sessionId)}/media/${item.file.name}`} />)
+// A file is cheered in the session that holds it, and only where that session has cheering at all.
+const none: MediaCheer[] = []
+function cheering({ session, cheers, reader, onCheer }: TranscriptView, sessionId: string, name: string): Cheering | undefined {
+  if (!cheers || !onCheer || sessionId !== session.id) return undefined
+  return { cheers: cheers[name] ?? none, reader, change: cheered => onCheer(name, cheered) }
+}
+event("image", row("image"), ({ row: item, view }) => <SharedMedia kind="image" filename={item.name} label="Generated image"
+  url={`/api/sessions/${encodeURIComponent(item.sessionId)}/images/${item.name}`} cheering={cheering(view, item.sessionId, item.name)} />)
+event("media", row("media"), ({ row: item, view }) => <SharedMedia kind={item.file.kind} filename={item.file.filename}
+  text={item.file.text} url={`/api/sessions/${encodeURIComponent(item.sessionId)}/media/${item.file.name}`}
+  cheering={cheering(view, item.sessionId, item.file.name)} />)
 event("artifact", row("artifact"), ({ row: item, view: { onOpenTab } }) => <Button type="button" size="sm" variant="outline"
   className="publication-chip" title={item.artifact.name} onClick={event => onOpenTab({ kind: "artifact", ...item.artifact }, event.currentTarget)}>
   <FileText size={15} /><span>{item.artifact.name}</span>
@@ -370,6 +431,11 @@ interface TranscriptProps {
   onDecideApproval: (approvalId: string, approved: boolean, always?: boolean) => Promise<void>
   yoloAllowed?: boolean
   onSendNow?: (activeRunId: string, queuedRunId: string) => void
+  /** Who cheered each picture or video. Absent where the session has no cheering, and then none is drawn. */
+  cheers?: MediaCheers
+  /** Who is reading, to tell their own cheer from the others. */
+  reader?: string
+  onCheer?: (name: string, cheered: boolean) => Promise<void>
   onOpenTab: (tab: ArtifactTab, opener: HTMLElement) => void
   openArtifact?: string
   onOpenArtifact: (id: string) => void
@@ -378,7 +444,7 @@ interface TranscriptProps {
   onDrawn?: () => void
 }
 
-export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, openArtifact, onOpenArtifact, bot, onDrawn, yoloAllowed = true }: TranscriptProps) {
+export function Transcript({ session, sessions, timeline, approvals, harnesses, media, running, queued = false, followUpRuns, activeRunId, compactionStartedAt, onSelectSession, onDecideApproval, onSendNow, onOpenTab, openArtifact, onOpenArtifact, bot, onDrawn, yoloAllowed = true, cheers, reader, onCheer }: TranscriptProps) {
   const { items, lastUserMessageId, latestSeq } = timeline
   const shared = Boolean(session.sharedBy) || hasOtherSpeakers(items)
   // Other people in the chat already get names of their own.
@@ -442,12 +508,13 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   React.useLayoutEffect(() => { openTab.current = onOpenTab })
   const openFile = React.useCallback<OpenFile>((file, opener) => openTab.current(workspaceTab(file), opener), [])
   // The handlers as they are now, read when one is used, so a row drawn earlier never calls an old one.
-  const latest = React.useRef({ onSelectSession, onSendNow })
-  React.useLayoutEffect(() => { latest.current = { onSelectSession, onSendNow } })
+  const latest = React.useRef({ onSelectSession, onSendNow, onCheer })
+  React.useLayoutEffect(() => { latest.current = { onSelectSession, onSendNow, onCheer } })
   const [handlers] = React.useState(() => ({
     onOpenTab: (tab: ArtifactTab, opener: HTMLElement) => openTab.current(tab, opener),
     onSelectSession: (id: string) => latest.current.onSelectSession(id),
     onSendNow: (running: string, queued: string) => latest.current.onSendNow?.(running, queued),
+    onCheer: async (name: string, cheered: boolean) => { await latest.current.onCheer?.(name, cheered) },
   }))
   // The computer is polled while a session runs and hands over a new list each time. The same captures keep the
   // list already in use, so a poll alone draws nothing again.
@@ -458,7 +525,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   // streaming in below does not draw the history above it again on every chunk. `around` is everything in the
   // view that a row can read and that is not a handler. Any change there draws every row anew.
   const around = [session, sessions, captures, bot, harnessNames, running, activeRunId, Boolean(onSendNow),
-    followUpRuns?.map(run => run.id).join(" "), openArtifact, new Date().toDateString()]
+    followUpRuns?.map(run => run.id).join(" "), openArtifact, new Date().toDateString(), cheers, reader, Boolean(onCheer)]
   const drawn = React.useRef<{ around: unknown[]; rows: WeakMap<TranscriptRow, { node: React.ReactNode; by: unknown; live: boolean; stopped: boolean }> }>(undefined)
   if (!drawn.current || drawn.current.around.some((value, index) => value !== around[index])) drawn.current = { around, rows: new WeakMap() }
   // Held by this render's rows, so a turn that draws its steps later still files them with the view they were drawn from.
@@ -593,7 +660,7 @@ export function Transcript({ session, sessions, timeline, approvals, harnesses, 
   const view: TranscriptView = {
     session, sessions, bot, media: captures, running, active, activeRunId, followUpRuns, harnessNames, stopped, artifactCache, openArtifact,
     render: renderRow, onOpenFile: openFile, onOpenTab: handlers.onOpenTab, onOpenArtifact, onSelectSession: handlers.onSelectSession,
-    onSendNow: onSendNow && handlers.onSendNow,
+    onSendNow: onSendNow && handlers.onSendNow, cheers, reader, onCheer: onCheer && handlers.onCheer,
   }
   function renderRow(item: TranscriptRow, index: number, items: TranscriptRow[]): React.ReactNode {
     const Row = eventSlot(item)?.component

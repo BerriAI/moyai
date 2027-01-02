@@ -154,7 +154,15 @@ type PreviewOptions = { userAuthored?: boolean }
 type SidebarMessage = NonNullable<Session["lastUserMessage"]> & { slackTs?: string }
 
 function eventUpdatesActivity(kind: SessionEventKind, payload: Record<string, unknown>) {
-  return kind !== "sandbox_checkpoint_failed" && !(kind === "status" && payload.code === "checkpoint_abandoned")
+  return eventIsWork(kind) && kind !== "sandbox_checkpoint_failed" && !(kind === "status" && payload.code === "checkpoint_abandoned")
+}
+
+/**
+ * Whether an event is part of the session's work. A cheer is not: it reaches the pages that have the session
+ * open, and leaves when the session was last active, where it sorts and what its sidebar row says as they were.
+ */
+export function eventIsWork(kind: SessionEventKind) {
+  return kind !== "media_cheered"
 }
 
 /**
@@ -1742,6 +1750,7 @@ export class PostgresStore implements Store {
     const preview = message
       ? sql`, last_user_message = ${JSON.stringify(message)}::jsonb || jsonb_build_object('at', now()), needs_you = NULL, next_steps = NULL` : sql``
     const activity = eventUpdatesActivity(kind, payload) ? sql`last_active_at = now(),` : sql``
+    const touched = eventIsWork(kind) ? sql`updated_at = now()` : sql`updated_at = s.updated_at`
     // Tool calls come many a second, so the session list hears about one only when it changes what the row says.
     // The row is locked before it is read, so the label this write replaces is the one it is compared with.
     const doing = sidebarActivity(kind, payload)
@@ -1755,7 +1764,7 @@ export class PostgresStore implements Store {
     const result = await this.db.execute(sql`
       WITH next AS (
         UPDATE sessions s SET latest_event_seq = s.latest_event_seq + 1,
-          ${activity} updated_at = now() ${preview} ${changed} ${shown}
+          ${activity} ${touched} ${preview} ${changed} ${shown}
         FROM (SELECT id, activity FROM sessions WHERE id = ${sessionId} FOR UPDATE) prior
         WHERE s.id = prior.id
         RETURNING s.latest_event_seq, s.user_id, prior.activity AS was
@@ -3255,7 +3264,7 @@ export class MemoryStore implements Store {
     session.latestEventSeq += 1
     const now = new Date().toISOString()
     if (eventUpdatesActivity(kind, payload)) session.lastActiveAt = now
-    session.updatedAt = now
+    if (eventIsWork(kind)) session.updatedAt = now
     const evt: SessionEvent = {
       id: `evt-${randomUUID()}`,
       sessionId,
