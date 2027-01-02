@@ -6274,15 +6274,18 @@ test("the session list includes a teammate's session once this person has messag
   const list = async (person: typeof guest) => (await person("GET", null)).json().sessions as Session[]
   assert.deepEqual(await list(guest), [])
   await send(reply("1700.150", "from Slack"))
-  await store.updateSession(id, { pinned: true })
+  await store.updateSession(id, { pinned: true, made: { pictures: 2 } })
   const [shared] = await list(guest)
   assert.equal(shared.id, id)
   assert.equal(shared.sharedBy, "a teammate")
+  // The owner's row says what was made. A teammate's copy of it keeps the plain word, as it has no still either.
+  assert.equal(shared.made, null)
   assert.equal(shared.pinned, false)
   assert.equal(shared.sandboxEndpoint, null)
   const [own] = await list(owner)
   assert.equal(own.sharedBy, undefined)
   assert.equal(own.pinned, true)
+  assert.deepEqual(own.made, { pictures: 2 })
   const expire = () => { workspace["listed"].clear(); workspace.steering["recentMembers"].clear() }
   slack.down = true
   assert.equal((await list(guest)).length, 1, "a recent answer survives a Slack outage")

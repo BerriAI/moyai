@@ -114,6 +114,17 @@ export const SessionSchema = z.object({
   activity: z.string().nullable().optional(),
   /** The picture or video the session last showed, as `images/<name>` or `media/<name>`, for its sidebar row. */
   proof: z.string().nullable().optional(),
+  /**
+   * What the session made since its owner last asked for something, counted when a turn completes: pictures and videos it
+   * showed, files it attached, artifacts it published. Empty when it completed and made none of those. Null when its
+   * latest turn failed or was stopped, when no turn has completed yet, and for anyone but the owner.
+   */
+  made: z.object({
+    pictures: z.number().int().positive().optional(),
+    videos: z.number().int().positive().optional(),
+    files: z.number().int().positive().optional(),
+    artifacts: z.number().int().positive().optional(),
+  }).nullable().optional(),
   pullRequests: z.array(SessionPullRequestSummarySchema).optional(),
   backlogDraft: z.object({ content: z.string(), mentions: Mentions.optional() }).nullable().optional(),
   nativeSessionId: z.string().nullable().default(null),

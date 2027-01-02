@@ -6,7 +6,7 @@ import { act, createElement, Profiler } from "react"
 import { createRoot } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
 import { SessionSchema, type Session, type SessionFolder } from "@moyai/shared"
-import { botChat, botSession, botSessions, filterableRows, filterHistoryRows, goalSessions, historyRows, personalSessions, rowState, SessionHistory, sessionBotId, sessionBotIds, shortTime, timeAgo, workingFamilies } from "../src/components/SessionHistory"
+import { botChat, botSession, botSessions, filterableRows, filterHistoryRows, goalSessions, historyRows, madeLabel, personalSessions, rowState, SessionHistory, sessionBotId, sessionBotIds, shortTime, timeAgo, workingFamilies } from "../src/components/SessionHistory"
 import { sessionPress } from "../src/components/SessionHistory"
 import { HomeActivity } from "../src/components/HomeActivity"
 import { boardTasks } from "../src/components/kanbanState"
@@ -270,6 +270,52 @@ test("rows say whether work is in progress, needs you, or just finished", () => 
   assert.deepEqual(state({ status: "idle", latestEventSeq: 9, linkedFromSessionId: "source" }), { tone: "finished", label: "Finished" })
   assert.equal(timeAgo(new Date(now - 3 * 60_000), now), "3 minutes ago")
   assert.equal(timeAgo(new Date(now - 2 * 3600_000), now), "2 hours ago")
+})
+
+test("a finished row says what its latest turn made, and stays Finished when that is nothing countable", () => {
+  const now = Date.parse("2026-11-25T13:00:00Z")
+  const sent = new Date(original)
+  const state = (patch: Partial<typeof first>) => rowState({ ...first, status: "idle", latestEventSeq: 4, ...patch }, sent, now)
+  const pr = (prNumber: number, status: string, repository = "berriai/moyai") => ({ repository, prNumber, branch: "b", status })
+  assert.deepEqual(state({ made: { pictures: 2 } }), { tone: "finished", label: "Done · 2 pictures" })
+  assert.equal(state({ made: { videos: 1 } }).label, "Done · 1 video")
+  assert.equal(state({ made: { files: 1 } }).label, "Done · 1 file")
+  assert.equal(state({ made: { artifacts: 3 } }).label, "Done · 3 artifacts")
+  assert.equal(state({ made: { pictures: 1, videos: 2 } }).label, "Done · 1 picture, 2 videos")
+  // A row has room for two kinds, and says there is more. Its tooltip names them all.
+  const everything = { pictures: 1, videos: 2, files: 1, artifacts: 1 }
+  assert.equal(state({ made: everything }).label, "Done · 1 picture, 2 videos and more")
+  assert.equal(madeLabel({ made: everything }, true), "1 picture, 2 videos, 1 file, 1 artifact")
+  const html = renderToStaticMarkup(createElement(SessionHistory, {
+    rows: historyRows([{ ...first, status: "idle", latestEventSeq: 4, made: everything }], new Set()), selected: "", onOpen() {}, onDelete() {}, onTogglePin() {}, onAcknowledge() {}, onAction() {},
+  }))
+  assert.match(html, /title="[^"]*1 picture, 2 videos, 1 file, 1 artifact[^"]*"/)
+  assert.match(html, /data-tone="finished"[^>]*>Done · 1 picture, 2 videos and more<\/time>/)
+  // Nothing countable, or a server that does not say: the word stays as it was.
+  for (const made of [null, undefined, {}]) assert.equal(state({ made }).label, "Finished")
+  assert.equal(state({ made: null, pullRequests: [] }).label, "Finished")
+
+  // A pull request is named only when the turn completed and made nothing else, and in the state it is in now.
+  const done = (pullRequests: ReturnType<typeof pr>[]) => state({ made: {}, pullRequests }).label
+  assert.equal(done([pr(1, "merged")]), "Done · PR merged")
+  assert.equal(done([pr(1, "open")]), "Done · PR open")
+  assert.equal(done([pr(1, "merged"), pr(2, "merged")]), "Done · 2 PRs merged")
+  // An open one wins, as it does for the row's icon, and only those are counted.
+  assert.equal(done([pr(1, "merged"), pr(2, "open")]), "Done · PR open")
+  assert.equal(done([pr(1, "merged", "gitlab.com/group/project")]), "Done · MR merged")
+  assert.equal(done([pr(1, "merged", "gitlab.com/group/project"), pr(2, "merged")]), "Done · 2 pull requests merged")
+  // A pull request closed without merging is nothing made.
+  assert.equal(done([pr(1, "closed")]), "Finished")
+  assert.equal(state({ made: { pictures: 1 }, pullRequests: [pr(1, "merged")] }).label, "Done · 1 picture")
+  // A turn that was stopped or failed, and a teammate's row, carry no count. Their pull request does not make them done.
+  for (const made of [null, undefined]) assert.equal(state({ made, pullRequests: [pr(1, "merged")] }).label, "Finished")
+
+  // Every other state keeps its own word, whatever the last turn made.
+  const made = { pictures: 2 }
+  assert.equal(state({ made, status: "running" }).label, "Working")
+  assert.equal(state({ made, status: "failed" }).label, "Failed")
+  assert.equal(state({ made, needsYou: "Pick a region" }).label, "Needs you")
+  assert.equal(state({ made, lastActiveAt: "2026-11-24T12:00:00Z" }).label, timeAgo(sent, now))
 })
 
 test("saving the workspace after a turn reads like an idle session, not Working", () => {

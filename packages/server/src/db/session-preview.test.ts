@@ -156,7 +156,106 @@ for (const backend of ["memory", "postgres"]) {
   })
 }
 
-it("postgres clears the sidebar step of a run that a restart abandoned", { skip: !databaseUrl }, async t => {
+for (const backend of ["memory", "postgres"]) {
+  it(`${backend} counts what a session made since it was last asked for its sidebar row`, {
+    skip: backend === "postgres" && !databaseUrl,
+  }, async t => {
+    const store = backend === "memory" ? new MemoryStore() : new PostgresStore(new pg.Pool({ connectionString: databaseUrl }))
+    const id = randomUUID(), userId = randomUUID()
+    const now = new Date().toISOString()
+    await store.init()
+    t.after(async () => {
+      try { await store.deleteSession(id) } finally { await store.close() }
+    })
+    await store.createSession(SessionSchema.parse({
+      id, userId, title: "Test", harnessId: "test", modelId: "test", blueprintId: "test",
+      lastActiveAt: now, createdAt: now, updatedAt: now,
+    }))
+    let notified = 0
+    const unsubscribe = store.subscribeSessions(userId, () => { notified += 1 })
+    t.after(unsubscribe)
+    const made = async () => (await store.listSessions(userId, { sidebar: true }))[0].made ?? null
+    const turn = async (events: Array<[Parameters<typeof store.appendEvent>[2], Record<string, unknown>]>, status: "completed" | "failed" | "interrupted" = "completed", asked: Record<string, unknown> = {}) => {
+      const runId = randomUUID()
+      await store.createRun(RunSchema.parse({
+        id: runId, sessionId: id, operationKey: randomUUID(), status: "running", prompt: "work", harnessId: "test", modelId: "test",
+        writerEpoch: 0, startedAt: new Date().toISOString(),
+      }))
+      await store.appendEvent(id, runId, "user_message", { text: "work", ...asked })
+      for (const [kind, payload] of events) await store.appendEvent(id, runId, kind, payload)
+      // Nothing is said while the turn is still working.
+      const before = await made()
+      notified = 0
+      await store.updateRun(runId, { status, finishedAt: new Date().toISOString() })
+      return before
+    }
+    const file = (name: string, kind: "image" | "video") =>
+      ["shared_file", { name, kind, mimeType: kind === "image" ? "image/png" : "video/mp4", size: 1, filename: `demo.${kind}` }] as const
+    assert.equal(await made(), null)
+
+    const first = `${randomUUID()}.png`, clip = `${randomUUID()}.mp4`, page = randomUUID()
+    assert.equal(await turn([
+      ["generated_image", { name: `image-${randomUUID()}.png` }],
+      [...file(first, "image")],
+      // A retried send_file can write its event twice. It is still one picture.
+      [...file(first, "image")],
+      [...file(clip, "video")],
+      ["artifact_published", { id: randomUUID(), name: "report.md", path: "out/report.md", size: 4 }],
+      // The same file attached again is one file, and a republished artifact is one artifact.
+      ["artifact_published", { id: randomUUID(), name: "report.md", path: "out/report.md", size: 5 }],
+      ["artifact_published", { id: randomUUID(), name: "notes.md", path: "out/notes.md", size: 5 }],
+      ["gateway_artifact", { artifactId: page }],
+      ["gateway_artifact", { artifactId: page.toUpperCase() }],
+      // A preview and a tool call are not things the row counts.
+      ["preview_published", { id: "a".repeat(32) + "-" + "b".repeat(16), name: "app", port: 3000 }],
+      ["tool_call", { callId: "1", name: "Bash" }],
+    ]), null)
+    assert.deepEqual(await made(), { pictures: 2, videos: 1, files: 2, artifacts: 1 })
+    if (backend === "memory") assert.equal(notified, 1)
+
+    // A turn that failed or was stopped is not done, so the row does not say Done for it.
+    const still = `${randomUUID()}.png`
+    await turn([[...file(still, "image")]], "failed")
+    assert.equal(await made(), null)
+    // The turn that picks the work back up counts everything made since the request, the failed turn's picture too.
+    await turn([], "completed", { automatic: true })
+    assert.deepEqual(await made(), { pictures: 1 })
+
+    // A turn that woke on its own carries on the same request, so it adds to the count and never clears it.
+    await turn([["assistant_message", { text: "CI passed." }]], "completed", { automatic: true })
+    assert.deepEqual(await made(), { pictures: 1 })
+    if (backend === "memory") assert.equal(notified, 0, "a turn that changes nothing on the row does not reload the session list")
+    await turn([[...file(clip, "video")], ["user_message", { text: "Make it shorter", steered: true }]], "completed", { automatic: true })
+    assert.deepEqual(await made(), { pictures: 1, videos: 1 })
+
+    await turn([], "interrupted", { automatic: true })
+    assert.equal(await made(), null)
+    await turn([], "completed", { automatic: true })
+    assert.deepEqual(await made(), { pictures: 1, videos: 1 })
+
+    // A new request starts the count again: a turn that made nothing is done with an empty count, which is not "not done".
+    assert.deepEqual(await turn([["assistant_message", { text: "It is 4." }]]), { pictures: 1, videos: 1 })
+    assert.deepEqual(await made(), {})
+    if (backend === "memory") assert.equal(notified, 1)
+
+    // A run that ends after a newer one started leaves the newer one's count alone.
+    const older = randomUUID()
+    await store.createRun(RunSchema.parse({
+      id: older, sessionId: id, operationKey: randomUUID(), status: "running", prompt: "work", harnessId: "test", modelId: "test",
+      writerEpoch: 0, startedAt: new Date(Date.now() - 60_000).toISOString(),
+    }))
+    await store.updateRun(older, { status: "failed", finishedAt: new Date().toISOString() })
+    assert.deepEqual(await made(), {})
+
+    // Something shown before the request, such as a copied transcript's picture, is not part of its count.
+    await store.appendEvent(id, null, "generated_image", { name: `image-${randomUUID()}.png` })
+    await turn([[...file(`${randomUUID()}.mp4`, "video")]])
+    assert.deepEqual(await made(), { videos: 1 })
+    assert.deepEqual((await store.getSession(id))?.made, { videos: 1 })
+  })
+}
+
+it("postgres clears the sidebar step and count of a run that a restart abandoned", { skip: !databaseUrl }, async t => {
   const pool = new pg.Pool({ connectionString: databaseUrl })
   const store = new PostgresStore(pool)
   const id = randomUUID(), runId = randomUUID()
@@ -175,11 +274,13 @@ it("postgres clears the sidebar step of a run that a restart abandoned", { skip:
   }))
   await store.appendEvent(id, runId, "tool_call", { callId: "1", name: "Bash" })
   assert.equal((await store.getSession(id))?.activity, "Run command")
+  await store.updateSession(id, { made: { pictures: 2 } })
   await pool.query("UPDATE sessions SET updated_at = now() - interval '5 minutes' WHERE id = $1", [id])
   await store.recoverAbandonedRuns(id)
   const recovered = await store.getSession(id)
   assert.equal(recovered?.status, "failed")
   assert.equal(recovered?.activity, null)
+  assert.equal(recovered?.made, null, "a turn the restart stopped is not done, whatever the turn before it made")
 })
 
 for (const backend of ["memory", "postgres"]) {
