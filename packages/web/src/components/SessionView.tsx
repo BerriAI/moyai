@@ -450,6 +450,8 @@ export function SessionView({
   const awaitingModels = draftAwaitingModels(Boolean(session), modelsLoading)
   // A skill chosen for this message is put in by the mention editor. Nothing is sent until it is there.
   const awaitingSkill = mentionsEnabled && Boolean(pendingSkill)
+  // Asking a teammate in needs the mention editor even where skills and connectors are not offered.
+  const mentionEditor = mentionsEnabled || Boolean(onAskPeople)
 
   async function perform(action: () => Promise<void>) {
     if (busy) return
@@ -497,10 +499,10 @@ export function SessionView({
     const input = promptRef.current
     // Home's own box keeps its four rows. Standing in for the mention editor there, it grows with its text as the
     // editor will, so a long draft does not change height when the editor arrives.
-    if (!input || !(session || mentionsEnabled)) return
+    if (!input || !(session || mentionEditor)) return
     input.style.height = "auto"
     input.style.height = `${Math.min(input.scrollHeight, 240)}px`
-  }, [prompt, session?.id, mentionsEnabled])
+  }, [prompt, session?.id, mentionEditor])
 
   // Next steps this session already started as their own sessions.
   const [startedSteps, setStartedSteps] = React.useState<string[]>([])
@@ -615,7 +617,7 @@ export function SessionView({
   // Standing in for the mention editor, the box takes the editor's height, so nothing moves when the editor arrives.
   // It waits while a chosen skill does, since the words would be sent without the skill.
   const plain = (
-    <textarea ref={setPrompt} aria-label={label} value={prompt} placeholder={placeholder} rows={session || mentionsEnabled ? 1 : 4}
+    <textarea ref={setPrompt} aria-label={label} value={prompt} placeholder={placeholder} rows={session || mentionEditor ? 1 : 4}
       disabled={awaitingSkill}
       onChange={e => composerDraft.setMessage({ text: e.target.value, mentions: [] })}
       onCompositionStart={() => setComposingText(true)}
@@ -638,9 +640,9 @@ export function SessionView({
         }
       }} />
   )
-  const input = mentionsEnabled
+  const input = mentionEditor
     ? <MentionInput plain={plain} hold={composingText} ref={setEditor} botId={session?.botId ?? undefined} value={draft} placement={session ? "top" : "bottom"} onChange={composerDraft.setMessage} onSend={() => void submit()}
-        pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} lastSent={lastSent} people={Boolean(onAskPeople)} />
+        pendingSkill={pendingSkill} onInserted={onSkillInserted} label={label} placeholder={placeholder} lastSent={lastSent} people={Boolean(onAskPeople)} tools={mentionsEnabled} />
     : plain
 
   const currentRefusal = reconcileQueueRefusal(refusal, activeRunId, flags)
@@ -684,14 +686,14 @@ export function SessionView({
       <div className="composer-actions">
         <div className="composer-tools">
           {!shared && (phone ? <ComposerMenu disabled={submitting} onAttach={uploads.open}
-            onInsert={mentionsEnabled ? trigger => editor.current?.insertTrigger(trigger) : undefined}
-            mention={onAskPeople && "Mention a connector or teammate"}
+            onInsert={mentionEditor ? trigger => editor.current?.insertTrigger(trigger) : undefined} skills={mentionsEnabled}
+            mention={onAskPeople && (mentionsEnabled ? "Mention a connector or teammate" : "Mention a teammate")}
             bots={!session && !incognito && <ComposerBots onOpenSession={onSelectSession} />} /> : uploads.button)}
           {!shared && uploads.input}
-          {mentionsEnabled && !phone && <>
-            <button type="button" aria-label="Skills" title="Skills (/)" onMouseDown={e => e.preventDefault()}
-              onClick={() => editor.current?.insertTrigger("/")}><BookOpen size={16} /><span>Skills</span></button>
-            <button type="button" aria-label={onAskPeople ? "Connectors and people" : "Connectors"} title={onAskPeople ? "Connectors and people (@)" : "Connectors (@)"} onMouseDown={e => e.preventDefault()}
+          {mentionEditor && !phone && <>
+            {mentionsEnabled && <button type="button" aria-label="Skills" title="Skills (/)" onMouseDown={e => e.preventDefault()}
+              onClick={() => editor.current?.insertTrigger("/")}><BookOpen size={16} /><span>Skills</span></button>}
+            <button type="button" aria-label={!mentionsEnabled ? "People" : onAskPeople ? "Connectors and people" : "Connectors"} title={!mentionsEnabled ? "People (@)" : onAskPeople ? "Connectors and people (@)" : "Connectors (@)"} onMouseDown={e => e.preventDefault()}
               onClick={() => editor.current?.insertTrigger("@")}><AtSign size={16} /><span>{onAskPeople ? "Mention" : "Connectors"}</span></button>
           </>}
         </div>

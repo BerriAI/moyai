@@ -234,7 +234,7 @@ export function Sidebar({
   const personal = React.useMemo(() => personalSessions(sessions), [sessions])
   const botAsking = React.useMemo(() => anyBotNeedsYou(sessions), [sessions])
   // The same read as the Notifications page, so the tab and the page never disagree.
-  const { unread } = useNotifications(Boolean(account))
+  const { unread } = useNotifications(account?.id, Boolean(account))
   const [allBotSessions, setAllBotSessions] = React.useState(false)
   const rows = React.useMemo(() => historyRows(personal, slack), [personal, slack])
   const results = React.useMemo(() => filterHistoryRows(rows, term), [rows, term])

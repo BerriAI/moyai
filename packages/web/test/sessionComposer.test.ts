@@ -5311,6 +5311,16 @@ test("where nobody can be asked in, @ offers no teammates and the directory is n
   assert.equal(tin, undefined)
 })
 
+test("without skills and connectors, @ still offers teammates and nothing else is read", async t => {
+  const { v, editor, asked, tin } = await askingForTin(t, { mentionsEnabled: false, onAskPeople: async () => {} })
+  assert.deepEqual(asked, ["ti"])
+  assert.ok(tin, "the teammate is offered")
+  assert.equal(v.window.document.querySelector('[role="listbox"]')?.getAttribute("aria-label"), "People")
+  assert.equal(v.form().querySelector('button[aria-label="Skills"]'), null)
+  assert.ok(v.form().querySelector('button[aria-label="People"]'))
+  assert.ok(editor)
+})
+
 test("someone asked into a session sees its conversation, without the Slack mark or its owner's workspace", async t => {
   const v = await draftScenario(t)
   const shared = { ...v.a, sharedBy: "Tin Nguyen" }

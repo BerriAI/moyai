@@ -2,7 +2,7 @@ import React from "react"
 import { Bell } from "lucide-react"
 import type { SessionNotification } from "@moyai/shared"
 import { Button } from "@/components/ui/button"
-import { EmptyState, ErrorNotice, PanelHeader, errorMessage } from "./ManagementUI"
+import { EmptyState, ErrorNotice, PanelHeader, errorMessage, useQuietWait } from "./ManagementUI"
 import { formatRelativeTime } from "./kanbanState"
 import type { useNotifications } from "./useNotifications"
 import "./notifications.css"
@@ -25,14 +25,16 @@ export function NotificationsPage({ notifications, onOpenSession }: {
     return markRead(ids).catch(cause => setFailure(errorMessage(cause)))
   }
   const items = data?.notifications ?? []
-  return <section className="management-panel notifications-page" aria-label="Notifications">
+  const waiting = useQuietWait(isPending)
+  return <section className="management-panel notifications-page" aria-label="Notifications" aria-busy={isPending || undefined}>
     <div className="panel-content">
       <PanelHeader title="Notifications">
         {unread > 0 && <Button size="sm" variant="ghost" onClick={() => void read()}>Mark all read</Button>}
       </PanelHeader>
       {error && <ErrorNotice>{errorMessage(error)} <button type="button" onClick={() => void refetch()}>Retry</button></ErrorNotice>}
       {failure && <ErrorNotice>{failure}</ErrorNotice>}
-      {isPending ? <p className="management-muted loading-hint" role="status">Loading notifications…</p>
+      {waiting ? <p className="management-muted loading-hint" role="status">Loading notifications…</p>
+        : isPending ? null
         : !items.length ? !error && <EmptyState icon={Bell} title="No notifications"
           description="When a teammate asks you into a session or replies to you, it shows here." />
         : <ul className="notification-lines" aria-label="Notifications">{items.map(item => <li key={item.id}>

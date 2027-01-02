@@ -16,9 +16,9 @@
 }
 .rail-button span, .mobile-menu { display: none; }
 /* Unread notifications: the one count the navigation carries. */
-.nav-count { font-size: var(--ui-text-xs); font-weight: var(--ui-weight-medium); font-variant-numeric: tabular-nums; line-height: 16px; color: var(--ui-foreground); }
+.nav-count { font-size: var(--ui-text-xs); font-weight: var(--ui-weight-medium); font-variant-numeric: tabular-nums; line-height: var(--ui-space-6); color: var(--ui-foreground); }
 .rail-button .nav-count, .mobile-menu .nav-count {
-  display: block; position: absolute; top: 0; right: 0; min-width: 16px; padding: 0 var(--ui-space-2); border-radius: var(--ui-radius-full);
+  display: block; position: absolute; top: 0; right: 0; min-width: var(--ui-space-6); padding: 0 var(--ui-space-2); border-radius: var(--ui-radius-full);
   background: var(--ui-background); box-shadow: 0 0 0 1px var(--ui-border); text-align: center;
 }
 .mobile-places .nav-count { margin-left: auto; }

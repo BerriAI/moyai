@@ -17,7 +17,7 @@ const line = (change: Partial<SessionNotification>): SessionNotification => ({
 const listOf = (notifications: SessionNotification[]): SessionNotifications => ({ notifications, unread: notifications.filter(item => !item.read).length })
 
 /** The Notifications page and the tab's count, both on the one read the app gives them. */
-async function mount(t: TestContext, initial: SessionNotification[], options: { fail?: () => boolean; failRead?: boolean } = {}) {
+async function mount(t: TestContext, initial: SessionNotification[], options: { fail?: () => boolean; failRead?: boolean; holdRead?: (ids?: string[]) => Promise<void> | undefined } = {}) {
   const { window } = new JSDOM('<div id="root"></div>', { url: "http://localhost/notifications", pretendToBeVisual: true })
   const cleanup: (() => unknown)[] = [() => window.close()]
   t.after(async () => { for (const close of cleanup.reverse()) await close() })
@@ -29,7 +29,9 @@ async function mount(t: TestContext, initial: SessionNotification[], options: { 
       requests.push({ path, body })
       if (options.failRead) return Response.json({ error: "Could not mark it read." }, { status: 500 })
       held = held.map(item => !body.ids || body.ids.includes(item.id) ? { ...item, read: true } : item)
-      return Response.json(listOf(held))
+      const answer = listOf(held)
+      await options.holdRead?.(body.ids)
+      return Response.json(answer)
     }
     requests.push({ path })
     if (options.fail?.()) return Response.json({ error: "List unavailable" }, { status: 500 })
@@ -55,8 +57,9 @@ async function mount(t: TestContext, initial: SessionNotification[], options: { 
   const root = createRoot(document.querySelector("#root")!)
   cleanup.push(async () => { await act(async () => { root.unmount(); await new Promise(resolve => setTimeout(resolve, 0)) }); client.clear() })
   const opened: SessionNotification[] = []
+  let account = "user-1"
   function Host() {
-    const notifications = useNotifications()
+    const notifications = useNotifications(account)
     return React.createElement(React.Fragment, null,
       React.createElement("nav", { "aria-label": unreadLabel("Notifications", notifications.unread) }, React.createElement(NotificationCount, { count: notifications.unread })),
       React.createElement(NotificationsPage, { notifications, onOpenSession: item => void opened.push(item) }))
@@ -67,9 +70,15 @@ async function mount(t: TestContext, initial: SessionNotification[], options: { 
     for (let i = 0; i < 200 && !done(); i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
     assert.ok(done(), page())
   }
-  await until(() => !page().includes("Loading notifications"))
+  await until(() => !document.querySelector(".notifications-page[aria-busy]") && !page().includes("Loading notifications"))
   return {
     page, until, requests, opened,
+    /** Another account signs in, in the same page. */
+    switchAccount: (id: string, lines: SessionNotification[]) => act(async () => {
+      account = id
+      held = lines
+      root.render(React.createElement(QueryClientProvider, { client }, React.createElement(Host)))
+    }),
     count: () => document.querySelector("nav .nav-count")?.textContent ?? "",
     tab: () => document.querySelector("nav")!.getAttribute("aria-label"),
     lines: () => [...document.querySelectorAll<HTMLButtonElement>(".notification-lines button")],
@@ -147,4 +156,27 @@ test("a list that cannot be read says why and can be asked for again, and a fail
   await view.click("Mark all read")
   await view.until(() => view.page().includes("Could not mark it read."))
   assert.equal(view.count(), "1")
+})
+
+test("a slow answer to an earlier mark never makes lines marked after it unread again", { timeout: 20000 }, async t => {
+  let release = () => {}
+  const first = new Promise<void>(resolve => { release = resolve })
+  const view = await mount(t, [line({ id: "n1" }), line({ id: "n2", sessionId: "sess-2" })], { holdRead: ids => ids ? first : undefined })
+  await act(async () => view.lines()[0].click())
+  await view.click("Mark all read")
+  // The second mark waits for the first, so the answers land in the order they were asked for.
+  assert.equal(view.requests.filter(request => request.body).length, 1)
+  await act(async () => release())
+  await view.until(() => view.count() === "")
+  assert.deepEqual(view.requests.filter(request => request.body).map(request => request.body), [{ ids: ["n1"] }, {}])
+  assert.equal(view.lines().every(item => item.dataset.unread === undefined), true)
+})
+
+test("another account in the same page never sees the last account's lines", { timeout: 20000 }, async t => {
+  const view = await mount(t, [line({ sessionTitle: "Private to the first account" })])
+  assert.equal(view.count(), "1")
+  await view.switchAccount("user-2", [])
+  assert.equal(view.page().includes("Private to the first account"), false)
+  assert.equal(view.count(), "")
+  await view.until(() => view.page().includes("No notifications"))
 })

@@ -30,6 +30,8 @@ import { watchTurn } from "./turn-watch.js"
 import { SlackThreadEvents, threadMessage } from "./thread.js"
 import { goalStore } from "../plugins/goals/store.js"
 import { botStore } from "../plugins/bots/store.js"
+import { personId } from "../plugins/notifications/comments.js"
+import { notificationStore } from "../plugins/notifications/store.js"
 
 const config = loadConfig({
   MOYAI_CHECKPOINT_STORAGE: "local",
@@ -6054,6 +6056,20 @@ test("an owner's per-thread grant opens the session, and a Slack outage is not r
     assert.match(response.body, /Couldn’t check your Slack channel access/)
     mock.mock.restore()
   }
+})
+
+test("someone asked into a Slack session still opens it while Slack cannot be asked", async t => {
+  const { store, workspace, installation, guest, teammate, id, slack } = await sharedWeb(t)
+  await workspace.messages.setPreferences(installation, user, { allowOrganization: false })
+  const recipientId = await personId(store, { ...teammate, name: teammate.id, email: `${teammate.id}@example.test`, role: "member" })
+  await notificationStore(store).saveNotifications([{
+    id: "asked-1", sessionId: id, recipientId, recipientName: "Teammate", actorId: user.id, actorName: "Owner", kind: "asked", eventSeq: 1, text: "look?",
+  }])
+  slack.down = true
+  const opened = await guest("GET")
+  assert.equal(opened.statusCode, 200, opened.body)
+  // The narrower view of someone asked in, since nothing says they are in the thread.
+  assert.equal(opened.json().session.askedIn, true)
 })
 
 test("a teammate's web message is posted to Slack as them and handled like their Slack reply", async t => {

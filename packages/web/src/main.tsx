@@ -139,7 +139,7 @@ function App({ account, onAccountChange }: {
   const workspaceApps = React.useMemo(() => workspaceAppsFor(account?.role, account?.permissions),
     [account?.role, account?.permissions])
   // The mention editor is a chunk of its own. Fetched while the session loads, it is in the composer's first draw.
-  const writesMentions = account?.skillsEnabled
+  const writesMentions = Boolean(account)
   React.useEffect(() => {
     if (writesMentions) void preloadPromptInput()
   }, [writesMentions])
@@ -210,7 +210,7 @@ function App({ account, onAccountChange }: {
   const activeSessionIdRef = React.useRef(activeSessionId)
   const composerDrafts = useComposerDrafts()
   // One read for the tab's count and the Notifications page.
-  const notifications = useNotifications(Boolean(account))
+  const notifications = useNotifications(account?.id, Boolean(account))
   const creationGeneration = React.useRef(0)
   // Counts the times the person left a composer, so a send can tell whether they are still there.
   const composerExits = React.useRef(0)
