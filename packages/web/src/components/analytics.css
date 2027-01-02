@@ -79,6 +79,7 @@
   border: 1px solid var(--ui-border);
   background: var(--ui-surface);
   color: var(--ui-foreground);
+  font-family: inherit;
   font-size: 12px;
 }
 
@@ -966,8 +967,8 @@ html[data-theme="light"] .an-tools-charts {
 /* Phone: the section picker already names the page, filters are touch sized and each cost card takes a full row. */
 @media (max-width: 720px) {
   .an-inner > .management-heading h1 { position: absolute; clip-path: inset(50%); }
-  .an-control-group, .an-control-group > .an-select { flex: 1 1 auto; }
-  .an-select { height: 44px; font-size: var(--ui-text-lg); }
+  .an-control-group, .an-control-group > .an-select { flex: 1 1 auto; min-width: 0; }
+  .an-select { height: 44px; max-width: 100%; font-size: var(--ui-text-lg); text-overflow: ellipsis; }
   .an-segmented { flex: 1 1 auto; }
   .an-segmented button { flex: 1 1 auto; min-height: 40px; font-size: var(--ui-text-md); }
   .an-hero-pr-kpis, .an-hero-stat { flex: 1 1 100%; }
