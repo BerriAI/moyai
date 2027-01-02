@@ -65,7 +65,11 @@ TEMPORAL_VALUES_FILES=()
 OPENSANDBOX_NAMESPACE="${OPENSANDBOX_NAMESPACE:-opensandbox-system}"
 SANDBOX_NAMESPACE="${SANDBOX_NAMESPACE:-opensandbox}"
 # OpenSandbox 1.3.1 (tag release-1.3.1), pinned to its commit so the chart cannot change.
-OPENSANDBOX_COMMIT="${OPENSANDBOX_COMMIT:-0ffc3cf1b75b88027dd208582366944e7bb0dd2d}"
+# The SHA-256 is of GitHub's source archive for that commit and is checked before extracting.
+OPENSANDBOX_DEFAULT_COMMIT="0ffc3cf1b75b88027dd208582366944e7bb0dd2d"
+OPENSANDBOX_DEFAULT_SHA256="7f5597d9ca7cc52f771300e0d95b42afcffae0b4ddf2d6bcea26dc2308358f12"
+OPENSANDBOX_COMMIT="${OPENSANDBOX_COMMIT:-$OPENSANDBOX_DEFAULT_COMMIT}"
+OPENSANDBOX_SHA256="${OPENSANDBOX_SHA256:-}"
 OPENSANDBOX_DOMAIN="${OPENSANDBOX_DOMAIN:-}"
 OPENSANDBOX_PROTOCOL="${OPENSANDBOX_PROTOCOL:-http}"
 OPENSANDBOX_VALUES_FILES=()
@@ -168,6 +172,8 @@ OpenSandbox:
   --sandbox-namespace NS     Namespace sandbox Pods run in. Default: opensandbox
   --opensandbox-commit SHA   OpenSandbox source commit to install the chart from.
                              Default: $OPENSANDBOX_COMMIT (1.3.1)
+  --opensandbox-sha256 HEX   SHA-256 of that commit's source archive. Required
+                             with --opensandbox-commit; known for the default.
   --opensandbox-values FILE  Extra OpenSandbox values file. Repeatable.
   --opensandbox-domain H:PORT
                              Use an OpenSandbox server you already run. Implies
@@ -309,6 +315,7 @@ while [ $# -gt 0 ]; do
     --opensandbox-namespace) OPENSANDBOX_NAMESPACE="$val" ;;
     --sandbox-namespace) SANDBOX_NAMESPACE="$val" ;;
     --opensandbox-commit) OPENSANDBOX_COMMIT="$val" ;;
+    --opensandbox-sha256) OPENSANDBOX_SHA256="$val" ;;
     --opensandbox-values) OPENSANDBOX_VALUES_FILES+=("$val") ;;
     --opensandbox-domain) OPENSANDBOX_DOMAIN="$val"; SKIP="${SKIP:+$SKIP,}opensandbox" ;;
     --opensandbox-protocol) OPENSANDBOX_PROTOCOL="$val" ;;
@@ -408,6 +415,13 @@ if has temporal; then
 fi
 
 if has opensandbox; then
+  if [ -z "$OPENSANDBOX_SHA256" ]; then
+    [ "$OPENSANDBOX_COMMIT" = "$OPENSANDBOX_DEFAULT_COMMIT" ] ||
+      die "--opensandbox-commit needs --opensandbox-sha256 with the SHA-256 of that commit's source archive"
+    OPENSANDBOX_SHA256="$OPENSANDBOX_DEFAULT_SHA256"
+  fi
+  command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 ||
+    die "sha256sum or shasum is required to verify the OpenSandbox download"
   OPENSANDBOX_DOMAIN="opensandbox-server.$OPENSANDBOX_NAMESPACE.svc.cluster.local:80"
   OPENSANDBOX_PROTOCOL="http"
   if ! h -n "$OPENSANDBOX_NAMESPACE" status opensandbox >/dev/null 2>&1 &&
@@ -619,8 +633,16 @@ install_opensandbox() {
   local src="$TMP_DIR/opensandbox"
   mkdir -p "$src"
   info "downloading OpenSandbox $OPENSANDBOX_COMMIT"
-  curl -fsSL "https://github.com/opensandbox-group/OpenSandbox/archive/$OPENSANDBOX_COMMIT.tar.gz" |
-    tar -xz -C "$src" --strip-components 1
+  local archive="$TMP_DIR/opensandbox.tar.gz" got
+  curl -fsSL -o "$archive" "https://github.com/opensandbox-group/OpenSandbox/archive/$OPENSANDBOX_COMMIT.tar.gz"
+  if command -v sha256sum >/dev/null 2>&1; then
+    got="$(sha256sum "$archive" | awk '{print $1}')"
+  else
+    got="$(shasum -a 256 "$archive" | awk '{print $1}')"
+  fi
+  [ "$got" = "$OPENSANDBOX_SHA256" ] ||
+    die "OpenSandbox archive SHA-256 mismatch: expected $OPENSANDBOX_SHA256, got $got"
+  tar -xzf "$archive" -C "$src" --strip-components 1
   local charts="$src/manifests/charts"
   [ -d "$charts/opensandbox" ] || die "OpenSandbox $OPENSANDBOX_COMMIT has no chart at manifests/charts/opensandbox"
   helm dependency build "$charts/opensandbox" >/dev/null
