@@ -12,7 +12,7 @@ These hold on every surface. A person or an agent building UI here follows them 
 4. **Every control has every state.** Rest, hover, focus-visible, pressed, disabled and, where it applies, selected and loading. A disabled button is `--ui-secondary` with muted text, never a dimmed primary. Hover and selection never change a font weight, so nothing shifts.
 5. **Things line up.** Content on one surface shares a left edge and a column width. Controls in one row share a height and a baseline. Numbers that change or sit in a column use tabular figures.
 6. **Targets are big enough.** 28px or more for an icon button with a pointer and 44px on touch, reaching past the glyph when it is smaller. Icon-only buttons have a tooltip and an `aria-label`.
-7. **Waiting is quiet, then clear.** Show nothing for the first 200ms, then a spinner or a skeleton the size of what is coming, kept for at least 300ms so it does not flash. A button that started something keeps its label and shows progress in place.
+7. **Waiting is quiet, then clear.** Show nothing for the first 200ms, then a spinner or a skeleton the size of what is coming, kept for at least 300ms so it does not flash. A button that started something keeps its label and shows progress in place. `useQuietWait` in [ManagementUI](src/components/ManagementUI.tsx) keeps this timing. A page that loads again keeps its last answer on screen and puts a `WaitingNote` beside what is loading.
 8. **Empty, failed and locked states are designed.** Empty is one muted sentence and one action, compact when it sits inside a form. A failure is shown once, beside what failed, with a way to retry. A setting someone else controls stays visible and says who controls it.
 9. **State never rides on color alone.** Pair it with a word or an icon, and use the same words everywhere: Working, Needs you, Failed, Ready.
 10. **Look at it before calling it done.** Open the real app in dark and light at 1440 by 900 and at a phone width, with real content: a long name, an empty list, a failure. Attach the screenshots to the pull request.
@@ -70,6 +70,7 @@ Start from [Skills](src/components/Skills.tsx) for a collection and [Settings](s
 2. Show frequently used setup actions in the first viewport. Keep account linking separate from automation triggers. Show admin controls only to admins.
 3. Use `SearchSelect` for choices that can grow. Keep short action menus direct. Support typing, arrow keys, Enter and Escape. Return focus when a dialog closes.
 4. Show progress at the action, preserve input after failures and offer a recovery path. Confirm destructive changes and name the item affected.
+5. A table that can run to hundreds of rows draws its first 100 and ends with `ShowMore`, which says how many are drawn and adds the next 100. Search, sort and export still cover every row, and a new search, sort or filter starts from the first 100 again.
 
 ## Bot portraits
 
