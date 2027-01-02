@@ -117,7 +117,7 @@ async function start(t) {
   assert.ok(browserPath, "CI needs Chrome or Chromium for the plugin frame test")
   const source = { entryPoints: [resolve(import.meta.dirname, "../packages/web/src/pluginFrame.ts")], bundle: true, write: false }
   const [forPage, forNode] = await Promise.all([build({ ...source, format: "iife", globalName: "pluginFrame" }), build({ ...source, format: "esm" })])
-  const { pluginContentPolicy, pluginFrameSdk } = await import(`data:text/javascript;base64,${Buffer.from(forNode.outputFiles[0].text).toString("base64")}`)
+  const { pluginFrameSdk, pluginPageHeaders } = await import(`data:text/javascript;base64,${Buffer.from(forNode.outputFiles[0].text).toString("base64")}`)
   const requests = { api: [], elsewhere: [] }
   const scripts = {}
   const elsewhere = await listen(t, (req, res) => {
@@ -137,10 +137,10 @@ async function start(t) {
   let app
   const plugins = await listen(t, (req, res) => {
     const { pathname, searchParams } = new URL(req.url, "http://plugins")
-    const send = (type, body, policy = true) => res.writeHead(200, {
-      "content-type": type, ...(policy && { "content-security-policy": pluginContentPolicy(app.origin) }),
-    }).end(body)
+    // The headers the plugin origin sends with every response, as the server does.
+    const send = (type, body, policy = true) => res.writeHead(200, { "content-type": type, ...(policy && pluginPageHeaders(app.origin)) }).end(body)
     if (pathname === "/panel.html") return send("text/html", `<!doctype html><body><script src="/moyai-plugin.js"></script><script src="/plugin.js?name=${searchParams.get("name")}"></script></body>`)
+    if (pathname === "/module.html") return send("text/html", `<!doctype html><body><script src="/moyai-plugin.js"></script><script type="module" src="/plugin.js?name=simple"></script></body>`)
     if (pathname === "/moyai-plugin.js") return send("text/javascript", pluginFrameSdk(app.origin))
     if (pathname === "/plugin.js") return send("text/javascript", scripts[searchParams.get("name")])
     // A fixture with no policy, to see what the sandbox alone does to a request for the app.
@@ -243,6 +243,14 @@ test("a hostile plugin in the sandboxed frame reads nothing of Moyai and sends n
   await page.goto(app.origin + "/open")
   await mount({ id: "control", srcdoc: reads, sandbox: "allow-scripts allow-same-origin" })
   assert.equal(await (await frameOf("control")).evaluate(() => window.results.got), `${canary}readable=${canary}${canary}`)
+})
+
+test("a panel written as a browser module loads in the sandboxed frame and gets its data", { skip, timeout: 60_000 }, async t => {
+  const { app, plugins, page, mount, frameOf } = await start(t)
+  await page.goto(app.origin + "/")
+  // The frame's origin is opaque, so its own module script is a cross-origin read the response has to allow.
+  await mount({ id: "module", entry: plugins.origin + "/module.html" })
+  assert.deepEqual((await (await frameOf("module")).evaluate(() => window.results)).data, granted)
 })
 
 test("with no policy at all, the sandbox alone keeps the session cookie and later pages out", { skip, timeout: 60_000 }, async t => {

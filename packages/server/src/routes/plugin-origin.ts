@@ -1,7 +1,8 @@
 import { realpath, readFile, stat } from "node:fs/promises"
 import { extname, join, sep } from "node:path"
 import Fastify, { type FastifyInstance } from "fastify"
-import { pluginContentPolicy, pluginFrameSdk } from "@moyai/shared"
+import fastifyRateLimit from "@fastify/rate-limit"
+import { pluginFrameSdk, pluginPageHeaders } from "@moyai/shared"
 import { applicationOrigin } from "../auth/auth.js"
 import type { AppConfig } from "../config.js"
 import type { PluginGrants } from "../runtime/plugin-grants.js"
@@ -53,36 +54,39 @@ export async function createPluginOriginServer(config: AppConfig, plugins: Plugi
       || (config.previewDomain && overlaps(domain, config.previewDomain))) {
     throw new Error("A plugin domain must not contain the Moyai UI or overlap the preview domain. A plugin domain under the UI's own host requires an HTTPS UI.")
   }
-  const policy = pluginContentPolicy(ui)
+  const headers = pluginPageHeaders(ui)
   const sdk = pluginFrameSdk(ui)
   const suffix = "." + domain
   const app = Fastify()
 
-  app.addHook("onRequest", async (_request, reply) => {
-    reply.header("content-security-policy", policy).header("x-content-type-options", "nosniff")
-      .header("referrer-policy", "no-referrer").header("cache-control", "no-store")
-  })
+  // Added before the limiter, so a refused request carries the policy too.
+  app.addHook("onRequest", async (_request, reply) => { reply.headers(headers) })
+  await app.register(fastifyRateLimit, { max: 600, timeWindow: "1 minute" })
   app.route({
     method: ["GET", "HEAD"], url: "/*",
     handler: async (request, reply) => {
       const hostname = request.hostname.toLowerCase()
       const id = hostname.endsWith(suffix) ? hostname.slice(0, -suffix.length) : ""
       const path = request.url.split("?", 1)[0]!
-      const type = contentTypes[extname(path)]
-      const plugin = /^[a-z0-9][a-z0-9-]{1,62}$/.test(id) && type && plainPath.test(path) ? await framedPlugin(plugins, grants, id) : null
+      const plugin = /^[a-z0-9][a-z0-9-]{1,62}$/.test(id) && contentTypes[extname(path)] && plainPath.test(path)
+        ? await framedPlugin(plugins, grants, id) : null
       if (!plugin) return reply.code(404).send()
-      if (path === PLUGIN_SDK_PATH) return reply.type(type!).send(sdk)
-      // Only a panel's page and the files beside or below it are public. The plugin's server module is not.
-      const open = plugin.manifest.web!.panels.some(({ page }) =>
-        path === "/" + page || (page.includes("/") && path.startsWith("/" + page.slice(0, page.lastIndexOf("/") + 1))))
-      if (!open) return reply.code(404).send()
-      // A link inside the checkout must not lead out of the plugin folder.
+      if (path === PLUGIN_SDK_PATH) return reply.type(contentTypes[".js"]!).send(sdk)
+      // Only a panel's page and the files beside or below it are public: plain names, of a kind a page loads.
+      const open = (file: string) => !!contentTypes[extname(file)] && plainPath.test(file) && plugin.manifest.web!.panels.some(({ page }) =>
+        file === "/" + page || (page.includes("/") && file.startsWith("/" + page.slice(0, page.lastIndexOf("/") + 1))))
+      if (!open(path)) return reply.code(404).send()
+      // A link is judged by where it leads. The file it names must itself be public, so a link in a panel's folder
+      // cannot hand out a file from elsewhere in the plugin or outside it. The server's own module is never public,
+      // even when the manifest keeps it in a panel's folder.
       const root = await realpath(plugin.dir)
       const file = await realpath(join(root, path)).catch(() => null)
-      if (!file || !file.startsWith(root.endsWith(sep) ? root : root + sep)) return reply.code(404).send()
+      const inside = file?.startsWith(root + sep) ? "/" + file.slice(root.length + 1).split(sep).join("/") : null
+      const entry = await realpath(join(root, plugin.manifest.entry)).catch(() => null)
+      if (!file || !inside || !open(inside) || file === entry) return reply.code(404).send()
       const info = await stat(file)
       if (!info.isFile() || info.size > MAX_FILE_BYTES) return reply.code(404).send()
-      return reply.type(type!).send(await readFile(file))
+      return reply.type(contentTypes[extname(file)]!).send(await readFile(file))
     },
   })
   app.setNotFoundHandler((_request, reply) => reply.code(404).send())

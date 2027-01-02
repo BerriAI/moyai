@@ -4,7 +4,7 @@
 import { pluginProtocol, type Session } from "@moyai/shared"
 
 // The policy and SDK the plugin origin serves live in @moyai/shared, where the server can reach them too.
-export { pluginContentPolicy, pluginFrameSdk, pluginProtocol } from "@moyai/shared"
+export { pluginContentPolicy, pluginFrameSdk, pluginPageHeaders, pluginProtocol } from "@moyai/shared"
 
 /** Scripts only. Never `allow-same-origin`: with it the frame would be Moyai's origin and could read the session. */
 export const pluginFrameSandbox = "allow-scripts"

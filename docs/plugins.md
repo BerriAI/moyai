@@ -134,8 +134,9 @@ MOYAI_PLUGIN_DOMAIN=plugins.example.com     # the notes plugin is then at https:
 - The domain must not be the Moyai address or contain it, and must not overlap `MOYAI_PREVIEW_DOMAIN`. The server refuses to start otherwise.
 - Moyai's session cookie is host-only, so a browser never sends it to the plugin domain. The plugin server has no cookie parser, no API and no sign-in.
 - A page is served only for a plugin that this server loaded, that is still installed at that commit, and whose `ui.slot:session.sidePanel` an admin approved. Taking the approval back or removing the plugin stops it at once.
-- Only a panel's page and the files beside or below it are public. A page at `web/panel.html` opens `web/`. A page at the top of the plugin folder is served alone, with none of the files beside it, so keep a panel and its scripts in a folder of their own. The manifest and the server entry are never served.
-- Every response carries the plugin policy from the [security model](plugin-security.md): the page is sandboxed even when opened in a tab, only Moyai may frame it, and it can load only its own files. Load Moyai's script first with `<script src="/moyai-plugin.js"></script>`, then your own.
+- Only a panel's page and the files beside or below it are public. A page at `web/panel.html` opens `web/`. A page at the top of the plugin folder is served alone, with none of the files beside it, so keep a panel and its scripts in a folder of their own. The manifest, hidden files and the server entry are never served, even if the entry sits in a panel's folder. A link is served only when the file it leads to is public too. Everything else in a panel's folder can be read by anyone who can reach the plugin domain, so keep server code and private files out of it.
+- Every response carries the plugin policy from the [security model](plugin-security.md): the page is sandboxed even when opened in a tab, only Moyai may frame it, and it can load only its own files. Load Moyai's script first with `<script src="/moyai-plugin.js"></script>`, then your own. Your script can be a classic script or a browser module.
+- One address can make 600 requests a minute to the plugin domain. After that it gets `429` until the minute ends.
 
 ## When a plugin is broken
 

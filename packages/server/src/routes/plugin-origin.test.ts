@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { afterEach, it } from "node:test"
 import cookie from "@fastify/cookie"
 import Fastify from "fastify"
-import { pluginContentPolicy } from "@moyai/shared"
+import { pluginContentPolicy, pluginPageHeaders } from "@moyai/shared"
 import { setSessionCookie } from "../auth/auth.js"
 import { loadConfig } from "../config.js"
 import { MemoryStore } from "../db/store.js"
@@ -37,9 +37,9 @@ const files = {
   "web/.env": "HIDDEN=1\n", "web/moyai-plugin.js": "throw new Error('a plugin cannot replace the SDK')\n",
 }
 
-async function start(extra: Record<string, string> = {}) {
+async function start(extra: Record<string, string> = {}, pluginFiles: Record<string, string> = files) {
   const store = new MemoryStore()
-  const repo = makePluginRepo(files)
+  const repo = makePluginRepo(pluginFiles)
   await new PluginRegistry(store, { allowSource: () => true }).install({ repoUrl: repo.url }, "admin-1")
   const server = await createServer({ config: loadConfig({ ...env, ...extra }), store, sandboxes, storage, allowPluginSource: () => true })
   const approve = (approved: string[]) => server.app.inject({ method: "PUT", url: "/api/admin/plugins/notes/permissions", payload: { approved } })
@@ -80,7 +80,9 @@ it("serves an approved plugin's panel from its own origin, under the plugin poli
   assert.equal(html.headers["content-type"], "text/html; charset=utf-8")
   assert.equal(html.headers["content-security-policy"], pluginContentPolicy(ui))
   assert.match(String(html.headers["content-security-policy"]), /^sandbox allow-scripts; .*frame-ancestors https:\/\/moyai\.example\.test$/)
-  assert.equal(html.headers["x-content-type-options"], "nosniff")
+  for (const [name, value] of Object.entries(pluginPageHeaders(ui))) assert.equal(html.headers[name], value, name)
+  assert.equal(html.headers["access-control-allow-origin"], "*", "a sandboxed page can load its own module scripts")
+  assert.equal(html.headers["access-control-allow-credentials"], undefined)
   assert.equal(html.headers["set-cookie"], undefined, "the plugin origin sets no cookie")
   assert.equal((await page("/web/panel.js")).body, files["web/panel.js"])
 
@@ -115,14 +117,37 @@ it("serves an approved plugin's panel from its own origin, under the plugin poli
   assert.equal((await page("/web/panel.html")).statusCode, 404)
 })
 
-it("does not follow a link out of the plugin folder", async t => {
-  const { server, approve, page } = await start({ MOYAI_PLUGIN_DOMAIN: "plugins.example.test" })
+it("a link is served only when the file it leads to is public too, and the server's module never is", async t => {
+  // This plugin keeps its server module in the panel's folder.
+  const inFolder = { ...files, "moyai-plugin.yaml": manifest.replace("entry: index.mjs", "entry: web/server.mjs"), "web/server.mjs": GOOD_ENTRY }
+  assert.notEqual(inFolder["moyai-plugin.yaml"], manifest)
+  const { server, approve, page } = await start({ MOYAI_PLUGIN_DOMAIN: "plugins.example.test" }, inFolder)
   t.after(() => server.close())
   await approve(["ui.slot:session.sidePanel"])
+  const web = join(server.pluginRegistry.loadedPlugin("notes")!.dir!, "web")
   const outside = join(mkdtempSync(join(tmpdir(), "moyai-outside-")), "outside.js")
   writeFileSync(outside, "export const outside = 1\n")
-  symlinkSync(outside, join(server.pluginRegistry.loadedPlugin("notes")!.dir!, "web", "link.js"))
-  assert.equal((await page("/web/link.js")).statusCode, 404)
+  symlinkSync(outside, join(web, "out.js"))
+  symlinkSync("../server-only.js", join(web, "up.js"))
+  symlinkSync(".env", join(web, "hidden.js"))
+  symlinkSync("server.mjs", join(web, "entry.js"))
+  symlinkSync("panel.js", join(web, "alias.js"))
+  assert.equal((await page("/web/panel.js")).statusCode, 200)
+  assert.equal((await page("/web/alias.js")).body, files["web/panel.js"], "a link to a public file is that file")
+  assert.equal((await page("/web/out.js")).statusCode, 404, "a link out of the plugin folder")
+  assert.equal((await page("/web/up.js")).statusCode, 404, "a link to a file outside the panel's folder")
+  assert.equal((await page("/web/hidden.js")).statusCode, 404, "a link to a hidden file")
+  assert.equal((await page("/web/server.mjs")).statusCode, 404, "the server's module, though it sits in the panel's folder")
+  assert.equal((await page("/web/entry.js")).statusCode, 404, "a link to the server's module")
+})
+
+it("limits how fast one address can ask, and the refusal carries the policy", async t => {
+  const { server, page } = await start({ MOYAI_PLUGIN_DOMAIN: "plugins.example.test" })
+  t.after(() => server.close())
+  for (let i = 0; i < 600; i++) await page("/web/panel.js")
+  const refused = await page("/web/panel.js")
+  assert.equal(refused.statusCode, 429)
+  assert.equal(refused.headers["content-security-policy"], pluginContentPolicy(ui))
 })
 
 it("refuses a plugin domain that contains the Moyai UI or overlaps the preview domain", async () => {

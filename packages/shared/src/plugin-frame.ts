@@ -17,6 +17,21 @@ export function pluginContentPolicy(appOrigin: string) {
 }
 
 /**
+ * Every header the plugin origin sends with every response. Plugin files are public and sent without credentials,
+ * so any origin may read them: a sandboxed page has an opaque origin, and the browser loads its own module scripts
+ * and fonts only when the response allows that.
+ */
+export function pluginPageHeaders(appOrigin: string) {
+  return {
+    "content-security-policy": pluginContentPolicy(appOrigin),
+    "access-control-allow-origin": "*",
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "cache-control": "no-store",
+  }
+}
+
+/**
  * The script the plugin origin serves as the plugin's SDK, loaded before the plugin's own script. It answers only
  * the app that framed it, and hands the plugin `moyai.onData`. Data arrives on a MessagePort given to this
  * document alone, so it cannot reach a page the frame later opens.
