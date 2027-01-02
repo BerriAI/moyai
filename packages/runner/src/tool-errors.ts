@@ -288,7 +288,30 @@ export function invalidArgumentFields(text: string) {
   return fields.length ? fields.join("; ") : undefined
 }
 
-export function readBuiltinToolErrorClass(name: "Read" | "WebSearch" | "WebFetch" | "TaskStop", text: string) {
+type BuiltinTool = "Read" | "WebSearch" | "WebFetch" | "TaskStop"
+
+// Harness built-in tools whose failures are classified from their error text.
+// OpenCode names the same tools in lowercase.
+const BUILTIN_TOOLS = new Map<string, BuiltinTool>([
+  ["Read", "Read"], ["WebSearch", "WebSearch"], ["WebFetch", "WebFetch"], ["TaskStop", "TaskStop"],
+  ["read", "Read"], ["websearch", "WebSearch"], ["webfetch", "WebFetch"],
+])
+
+/**
+ * The failure class of a harness built-in tool call, or undefined when the
+ * tool is not one of them.
+ */
+export function builtinToolErrorClass(name: string, signals: string[]) {
+  const builtin = BUILTIN_TOOLS.get(name)
+  if (!builtin) return
+  for (const text of signals) {
+    const errorClass = readBuiltinToolErrorClass(builtin, text)
+    if (errorClass) return errorClass
+  }
+  return builtin === "Read" ? "read.failed" : builtin === "WebSearch" ? "web_search.failed" : builtin === "WebFetch" ? "web_fetch.failed" : "task_stop.failed"
+}
+
+function readBuiltinToolErrorClass(name: BuiltinTool, text: string) {
   if (name === "TaskStop") {
     // The harness refuses to stop a background task that already ended or that
     // it no longer tracks. Nothing was left running, but the call did fail.

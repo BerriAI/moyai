@@ -30,7 +30,7 @@ import { configuredRelay, configuredServer } from "./relay.js"
 import { agentFileMode, agentIsolation, isolatedHarness, signalIsolatedHarness } from "./agent-isolation.js"
 import { refusedSessionDirectory, repositoryCwd } from "./session-directory.js"
 import { addRedactedSecret, getRunnerTracer, injectRunnerTraceHeaders, redactRunnerText, redactRunnerTextPrefix, withRedactedSecrets, withRunnerSpan } from "./telemetry.js"
-import { invalidArgumentFields, isCancelledToolClass, readBrowserFailure, readBuiltinToolErrorClass, readPiInvalidArguments, readToolErrorClass } from "./tool-errors.js"
+import { builtinToolErrorClass, invalidArgumentFields, isCancelledToolClass, readBrowserFailure, readPiInvalidArguments, readToolErrorClass } from "./tool-errors.js"
 import { isNetworkError, isNetworkStatus } from "./network-errors.js"
 import { addedHarnessEnv, addedHarnessSecrets, harnessForCommand, harnessInvocation, harnessLaunch, isExecutableAvailable, type AddedHarnesses } from "./harness-launch.js"
 import {
@@ -516,22 +516,9 @@ function toolFailureAttributes(update: ToolCall | ToolCallUpdate, name: string) 
   return Object.keys(attributes).length ? attributes : undefined
 }
 
-// Harness built-in tools whose failures are classified from their error text.
-// OpenCode names the same tools in lowercase.
-const BUILTIN_TOOLS = new Map<string, "Read" | "WebSearch" | "WebFetch" | "TaskStop">([
-  ["Read", "Read"], ["WebSearch", "WebSearch"], ["WebFetch", "WebFetch"], ["TaskStop", "TaskStop"],
-  ["read", "Read"], ["websearch", "WebSearch"], ["webfetch", "WebFetch"],
-])
-
 function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, signals: string[]) {
-  const builtin = BUILTIN_TOOLS.get(name)
-  if (builtin) {
-    for (const text of signals) {
-      const errorClass = readBuiltinToolErrorClass(builtin, text)
-      if (errorClass) return errorClass
-    }
-    return builtin === "Read" ? "read.failed" : builtin === "WebSearch" ? "web_search.failed" : builtin === "WebFetch" ? "web_fetch.failed" : "task_stop.failed"
-  }
+  const builtin = builtinToolErrorClass(name, signals)
+  if (builtin) return builtin
   const raw = update.rawOutput
   for (const blocks of [update.content, field(raw, "content"), field(field(raw, "result"), "content")]) {
     if (!Array.isArray(blocks)) continue
