@@ -161,14 +161,13 @@ export function registerSessionRoutes(
     return sessions.map(session => waking.has(session.id) ? { ...session, wakesParent: true } : session)
   }
   // Who an id is, remembered briefly: the list is rebuilt on every change, for every open tab, and names seldom change.
-  const people = new Map<string, { at: number; found: Promise<{ id: string; name: string } | undefined> }>()
+  // Nobody by that id is `undefined`. A lookup that failed is `null`, and is asked again next time.
+  const people = new Map<string, { at: number; found: Promise<{ id: string; name: string } | undefined | null> }>()
   const person = (id: string) => {
     const known = people.get(id)
     if (known && Date.now() - known.at < GUEST_NAME_TTL_MS) return known.found
-    const found = findDirectoryUser(store, id).then(user => {
-      const name = user?.name || user?.email
-      return user && name ? { id: user.id, name } : undefined
-    }, () => { people.delete(id); return undefined })
+    const found = findDirectoryUser(store, id).then(user => user ? { id: user.id, name: user.name || user.email } : undefined,
+      () => { people.delete(id); return null })
     if (people.size >= MAX_GUEST_NAMES) people.clear()
     people.set(id, { at: Date.now(), found })
     return found
@@ -183,11 +182,13 @@ export function registerSessionRoutes(
     if (!guests.size) return sessions
     const shown = new Set(own.map(session => session.id))
     const owner = await person(user.id)
+    // Without knowing who the owner is, one of their own sign-in ids could be drawn as a teammate. Show nobody instead.
+    if (owner === null) return sessions
     return Promise.all(sessions.map(async session => {
       const ids = shown.has(session.id) && guests.get(session.id)
       if (!ids) return session
       // Someone who signs in two ways holds two ids and is still one person, and the owner's other id is the owner.
-      const people = new Map((await Promise.all(ids.map(person))).filter(found => found !== undefined).map(found => [found.id, found.name]))
+      const people = new Map((await Promise.all(ids.map(person))).filter(found => found?.name).map(found => [found!.id, found!.name]))
       if (owner) people.delete(owner.id)
       const joinedBy = [...people.values()].sort((a, b) => a.localeCompare(b))
       return joinedBy.length ? { ...session, joinedBy } : session

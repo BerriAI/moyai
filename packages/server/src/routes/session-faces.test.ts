@@ -90,13 +90,25 @@ for (const backend of ["memory", "postgres"]) it(`a session names the teammates 
   const list = async (query = "", headers = {}) =>
     (await app.inject({ method: "GET", url: `/api/sessions${query}`, headers })).json().sessions as Row[]
   const faces = (rows: Row[], id: string) => rows.find(row => row.id === id)?.joinedBy
+  const detail = async (id: string, headers = {}) => (await app.inject({ method: "GET", url: `/api/sessions/${id}`, headers })).json().session as Row
+
+  // When the owner cannot be looked up, their own second sign-in id is never drawn as a teammate: nobody is.
+  // Asked first, before the server has learned who anyone is.
+  const lookup = store.getUser.bind(store)
+  store.getUser = async id => { if (id === "user-dev") throw new Error("down"); return lookup(id) }
+  try {
+    assert.equal((await detail(joined.id)).joinedBy, undefined)
+  } finally {
+    store.getUser = lookup
+  }
+  assert.deepEqual((await detail(joined.id)).joinedBy, ["Ana Lee", "noname@example.test", "Zed Young"])
+
   const rows = await list()
   assert.deepEqual(faces(rows, joined.id), ["Ana Lee", "noname@example.test", "Zed Young"])
   assert.equal(faces(rows, alone.id), undefined)
   assert.equal(faces(rows, secret.id), undefined, "an incognito session names nobody")
   assert.deepEqual(faces(await list(`?ids=${joined.id},${secret.id}`), joined.id), ["Ana Lee", "noname@example.test", "Zed Young"])
 
-  const detail = async (id: string, headers = {}) => (await app.inject({ method: "GET", url: `/api/sessions/${id}`, headers })).json().session as Row
   assert.deepEqual((await detail(joined.id)).joinedBy, ["Ana Lee", "noname@example.test", "Zed Young"])
   assert.equal((await detail(alone.id)).joinedBy, undefined)
   assert.equal((await detail(secret.id)).joinedBy, undefined)
