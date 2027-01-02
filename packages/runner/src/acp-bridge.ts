@@ -516,13 +516,21 @@ function toolFailureAttributes(update: ToolCall | ToolCallUpdate, name: string) 
   return Object.keys(attributes).length ? attributes : undefined
 }
 
+// Harness built-in tools whose failures are classified from their error text.
+// OpenCode names the same tools in lowercase.
+const BUILTIN_TOOLS = new Map<string, "Read" | "WebSearch" | "WebFetch" | "TaskStop">([
+  ["Read", "Read"], ["WebSearch", "WebSearch"], ["WebFetch", "WebFetch"], ["TaskStop", "TaskStop"],
+  ["read", "Read"], ["websearch", "WebSearch"], ["webfetch", "WebFetch"],
+])
+
 function toolCallErrorClass(update: ToolCall | ToolCallUpdate, name: string, signals: string[]) {
-  if (name === "Read" || name === "WebSearch" || name === "WebFetch" || name === "TaskStop") {
+  const builtin = BUILTIN_TOOLS.get(name)
+  if (builtin) {
     for (const text of signals) {
-      const errorClass = readBuiltinToolErrorClass(name, text)
+      const errorClass = readBuiltinToolErrorClass(builtin, text)
       if (errorClass) return errorClass
     }
-    return name === "Read" ? "read.failed" : name === "WebSearch" ? "web_search.failed" : name === "WebFetch" ? "web_fetch.failed" : "task_stop.failed"
+    return builtin === "Read" ? "read.failed" : builtin === "WebSearch" ? "web_search.failed" : builtin === "WebFetch" ? "web_fetch.failed" : "task_stop.failed"
   }
   const raw = update.rawOutput
   for (const blocks of [update.content, field(raw, "content"), field(field(raw, "result"), "content")]) {
