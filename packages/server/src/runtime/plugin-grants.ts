@@ -28,8 +28,16 @@ export class PluginGrants {
 
   /** What is approved for this install. Empty for any other commit, folder or repository. */
   async approved(plugin: Pinned & { id: string }): Promise<string[]> {
-    const grant = (await this.read(this.store)).grants[plugin.id]
-    return grant && grant.pin === pinOf(plugin) ? grant.approved : []
+    return (await this.reader())(plugin)
+  }
+
+  /** Reads the approvals once and answers for any number of installs, for a caller that lists them all. */
+  async reader(): Promise<(plugin: Pinned & { id: string }) => string[]> {
+    const { grants } = await this.read(this.store)
+    return plugin => {
+      const grant = grants[plugin.id]
+      return grant && grant.pin === pinOf(plugin) ? grant.approved : []
+    }
   }
 
   /** Records the approval. Only a permission the manifest asked for can be approved. */

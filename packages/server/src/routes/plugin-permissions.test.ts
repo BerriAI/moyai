@@ -31,14 +31,21 @@ it("nothing is approved until an admin approves it, and only what the manifest a
 
   const member = { authorization: `Bearer ${signSessionToken({ id: "member", email: "member@example.test", name: "Member", role: "member", teamId: null }, config.sessionSecret)}` }
   const put = (payload: unknown, headers = {}) => server.app.inject({ method: "PUT", url: `${url}/notes/permissions`, payload: payload as object, headers })
+  // Start from a stored approval, so a refused request that wrote anything would show.
+  assert.equal((await put({ approved: ["ui.slot:session.sidePanel"] })).statusCode, 200)
+  const kept = async (why: string) => assert.deepEqual((await permissions()).approved, ["ui.slot:session.sidePanel"], why)
   assert.equal((await put({ approved: ["session.read.meta"] }, member)).statusCode, 403, "a member cannot approve")
+  await kept("a member's request stores nothing")
   const extra = await put({ approved: ["session.read.meta", "session.read.transcript"] })
   assert.equal(extra.statusCode, 400, extra.body)
   assert.match(extra.json().error, /did not ask for: session\.read\.transcript/)
+  await kept("an approval of something the manifest did not ask for stores nothing")
   assert.equal((await put({ approved: ["session.read.meta"], trusted: true })).statusCode, 400, "an approval cannot make a plugin trusted")
-  assert.equal((await put({ approved: [] }, {})).statusCode, 200)
+  await kept("a body with an unknown key stores nothing")
   assert.equal((await server.app.inject({ method: "PUT", url: `${url}/missing/permissions`, payload: { approved: [] } })).statusCode, 404)
-  assert.deepEqual((await permissions()).approved, [], "a refused approval stores nothing")
+  await kept("a request for another plugin stores nothing")
+  assert.equal((await put({ approved: [] })).statusCode, 200)
+  assert.deepEqual((await permissions()).approved, [], "an empty list approves nothing")
 
   const logged: string[] = []
   const log = console.log
@@ -57,4 +64,19 @@ it("nothing is approved until an admin approves it, and only what the manifest a
   const early = await put({ approved: ["session.read.transcript"] })
   assert.equal(early.statusCode, 409, early.body)
   assert.deepEqual(await new PluginGrants(store).approved((await installer.list())[0]!), [])
+})
+
+it("a plugin that was skipped at start shows what it asks for as unknown, and cannot be approved", async t => {
+  const store = new MemoryStore()
+  const repo = makePluginRepo({ "moyai-plugin.yaml": asks("broken", ["session.read.meta"]), "index.mjs": "throw new Error('no')\n" })
+  await new PluginRegistry(store, { allowSource: () => true }).install({ repoUrl: repo.url }, "admin-1")
+  const config = loadConfig({ MOYAI_AUTH_MODE: "dev", MOYAI_TEMPORAL_ENABLED: "false" })
+  const server = await createServer({ config, store, sandboxes, storage, allowPluginSource: () => true })
+  t.after(() => server.close())
+
+  const listed = (await server.app.inject({ url: "/api/admin/plugins" })).json().plugins[0]
+  assert.equal(listed.load.status, "failed", JSON.stringify(listed.load))
+  assert.deepEqual(listed.permissions, { requested: null, approved: [] })
+  const put = await server.app.inject({ method: "PUT", url: "/api/admin/plugins/broken/permissions", payload: { approved: ["session.read.meta"] } })
+  assert.equal(put.statusCode, 409, put.body)
 })

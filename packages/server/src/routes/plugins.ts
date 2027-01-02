@@ -42,13 +42,16 @@ export function registerPluginRoutes(
     // `load` is null until the server restarts with this record installed. A report describes the
     // repository, folder and commit that were loaded at start, so it is shown only for that same record.
     const loaded = loadedAtStart()
+    const approvedFor = await grants?.reader()
     return {
-      plugins: await Promise.all(installed.map(async plugin => {
+      plugins: installed.map(plugin => {
         const running = loaded.some(was => sameInstall(was, plugin)) && !removedHere.has(plugin.id)
-        // What the manifest asks for is known only for the commit this process loaded. Nothing is approved by default.
-        const requested = running ? plugins.loadedPlugin(plugin.id)?.manifest.permissions ?? [] : null
-        return { ...plugin, load: running ? plugins.report(plugin.id) : null, permissions: { requested, approved: await grants?.approved(plugin) ?? [] } }
-      })),
+        // What the manifest asks for is known only when this process loaded that commit. A plugin that was
+        // skipped, or a commit not loaded yet, has null: unknown, which is not the same as asking for nothing.
+        const manifest = running ? plugins.loadedPlugin(plugin.id)?.manifest : undefined
+        const requested = manifest ? manifest.permissions ?? [] : null
+        return { ...plugin, load: running ? plugins.report(plugin.id) : null, permissions: { requested, approved: approvedFor?.(plugin) ?? [] } }
+      }),
     }
   })
 

@@ -103,7 +103,7 @@ Install checks the manifest, the `sdk` range against the server's version, and t
 
 ### Approve what a plugin asks for
 
-`GET /api/admin/plugins` shows `permissions.requested`, from the manifest of the commit this server loaded, and `permissions.approved`. Nothing is approved by default.
+`GET /api/admin/plugins` shows `permissions.requested`, from the manifest of the commit this server loaded, and `permissions.approved`. `requested` is `null` when the server has not loaded that commit or skipped the plugin: what it asks for is then unknown. Nothing is approved by default.
 
 ```bash
 curl -s -X PUT http://localhost:8787/api/admin/plugins/prompt-check/permissions \
