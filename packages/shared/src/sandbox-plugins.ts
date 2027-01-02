@@ -202,7 +202,7 @@ export const DEFAULT_SANDBOX_PLUGINS: readonly SandboxPlugin[] = [
   {
     id: "ubuntu-dev",
     name: "Ubuntu Dev (Optional Root)",
-    description: "Developer sandbox matching GitHub Actions tooling, with optional sudo/root and persistent /workspace runtimes.",
+    description: "Developer sandbox matching GitHub Actions tooling, with persistent /workspace runtimes. It grants passwordless sudo, so root access is opt-in for trusted teams: disabled by default, enabled by extending it into a custom sandbox.",
     version: "1.0.0",
     source: "builtin",
     extendsTemplateId: null,
@@ -211,7 +211,8 @@ export const DEFAULT_SANDBOX_PLUGINS: readonly SandboxPlugin[] = [
     subpath: null,
     commitSha: null,
     readme: null,
-    enabled: true,
+    // Passwordless sudo is opt-in: admins enable it per team by extending this template.
+    enabled: false,
     allowedTeamIds: null,
     imageRef: "ghcr.io/berriai/moyai-sandbox-ubuntu-dev:2.0.0",
     imagePullSecret: null,
