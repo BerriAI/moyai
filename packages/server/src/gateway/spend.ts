@@ -184,6 +184,24 @@ async function inParallel<T, R>(items: T[], task: (item: T) => Promise<R>): Prom
   return results
 }
 
+/** Gives each task its own promise while keeping at most `ROLLUP_CONCURRENCY` of them in flight, first come first served. */
+function rollupQueue() {
+  let free = ROLLUP_CONCURRENCY
+  const waiting: Array<() => void> = []
+  return async <R>(task: () => Promise<R>): Promise<R> => {
+    if (free > 0) free--
+    else await new Promise<void>(resolve => waiting.push(resolve))
+    try {
+      return await task()
+    } finally {
+      // A finished task hands its place to the next one waiting.
+      const next = waiting.shift()
+      if (next) next()
+      else free++
+    }
+  }
+}
+
 /**
  * Picks the wanted sessions out of an all-session rollup. Whatever the `moyai` tag spent on a day beyond those
  * sessions (untagged or older traffic, sessions not asked for) comes back as one entry without a session or model.
@@ -381,8 +399,8 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
   }
 
   /**
-   * Reads the given weeks, oldest first, and caches each one that has a key. A week another load is already reading
-   * is shared. Returns null when any fails, and callers then name their sessions for a while: the weeks that were
+   * Reads the given weeks and caches each one that has a key, returning them in the order given. A week another load
+   * is already reading is shared. Returns null when any fails, and callers then name their sessions for a while: the weeks that were
    * read stay cached, and a week that failed keeps whatever was cached for it before.
    */
   private async loadSlices(wanted: Slice[], params: GatewaySpendParams): Promise<AllSessionsRollup[] | null> {
@@ -393,12 +411,12 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
     const totals = fresh.length
       ? this.fetchModelTotals({ ...params, startDate: fresh[0].startDate, endDate: fresh.at(-1)!.endDate })
       : null
-    const sessions = inParallel(fresh, slice => this.fetchSessionSlice({ ...params, startDate: slice.startDate, endDate: slice.endDate }))
-    const reads = wanted.map(slice => {
-      const index = fresh.indexOf(slice)
-      if (index < 0) return this.sliceInflight.get(slice.key!)!
-      const read = Promise.all([totals, sessions]).then(([models, weeks]): AllSessionsRollup | null => {
-        const entries = weeks[index]
+    const queue = rollupQueue()
+    const reads = new Map<Slice, Promise<AllSessionsRollup | null>>()
+    // Newest first: a shorter view that joins this load wants the recent weeks and gets each as soon as it is read.
+    for (const slice of [...fresh].reverse()) {
+      const sessions = queue(() => this.fetchSessionSlice({ ...params, startDate: slice.startDate, endDate: slice.endDate }))
+      const read = Promise.all([totals, sessions]).then(([models, entries]): AllSessionsRollup | null => {
         if (!models || !entries) return null
         // A week holds only its own days, whatever range the request that read them covered.
         const inWeek = (row: { date: string }) => row.date >= slice.startDate && row.date <= slice.endDate
@@ -413,13 +431,16 @@ export class GatewaySpendClient implements GatewaySpendFetcher {
         }
         return rollup
       })
-      if (slice.key === null) return read
       const key = slice.key
+      if (key === null) {
+        reads.set(slice, read)
+        continue
+      }
       const pending = read.finally(() => this.sliceInflight.delete(key))
       this.sliceInflight.set(key, pending)
-      return pending
-    })
-    const loaded = await Promise.all(reads)
+      reads.set(slice, pending)
+    }
+    const loaded = await Promise.all(wanted.map(slice => reads.get(slice) ?? this.sliceInflight.get(slice.key!)!))
     if (loaded.every(rollup => rollup !== null)) return loaded
     // The gateway could not list every session tag (an older version, or too much to return in time).
     // Callers name their sessions instead, which also reports why when the gateway is down altogether.

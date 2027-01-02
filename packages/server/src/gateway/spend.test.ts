@@ -31,7 +31,7 @@ interface Request {
   tags: string[] | null
 }
 
-function makeGateway(t: TestContext, options: { fail?: (request: Request) => boolean; scale?: () => number } = {}) {
+function makeGateway(t: TestContext, options: { fail?: (request: Request) => boolean; scale?: () => number; hold?: (request: Request) => Promise<void> | undefined } = {}) {
   t.mock.timers.enable({ apis: ["Date"], now: NOW })
   const requests: Request[] = []
   const login = {
@@ -43,6 +43,7 @@ function makeGateway(t: TestContext, options: { fail?: (request: Request) => boo
         tags: query.get("tags")?.split(",") ?? null,
       }
       requests.push(request)
+      await options.hold?.(request)
       if (options.fail?.(request)) return new Response(null, { status: 500 })
       const results = []
       // Newest first, and nothing after today, like the gateway.
@@ -250,6 +251,23 @@ describe("GatewaySpendClient weekly slices", () => {
     assertMatches(month, view(30))
     assertMatches(week, view(7))
     assert.equal(weeksRead(gateway.requests).length, 9)
+  })
+
+  it("gives a short view its weeks before a longer load it joined has read the older ones", async t => {
+    let release = () => {}
+    const held = new Promise<void>(resolve => { release = resolve })
+    const gateway = makeGateway(t, { hold: request => (!request.tags && request.startDate < "2026-03-26" ? held : undefined) })
+
+    const quarter = gateway.read(view(90))
+    const week = await gateway.read(view(7))
+    assertMatches(week, view(7))
+    // The three recent weeks came back, and the six older ones asked for since are still held.
+    assert.deepEqual(weeksRead(gateway.requests).slice(-3), ["2026-03-26", "2026-04-02", "2026-04-09"])
+    assert.equal(weeksRead(gateway.requests).length, 9, "no more than six weeks are read at once, newest first")
+
+    release()
+    assertMatches(await quarter, view(90))
+    assert.equal(weeksRead(gateway.requests).length, 26)
   })
 
   it("matches naming each session when the range starts and ends inside a week", async t => {
